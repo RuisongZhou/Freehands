@@ -1,0 +1,21 @@
+Freehands
+
+The command lines (one short command per line) and the rule that sending,
+deleting and paying ask first follow Freefall
+(https://github.com/walidboulanouar/freefall, MIT License, Copyright (c) 2026
+Freefall contributors). No Freefall source file is included.
+
+app/src/main/java/dev/freehands/shell/ShellContext.kt and the virtual display
+flags in Screens.kt follow scrcpy (https://github.com/Genymobile/scrcpy,
+Apache License 2.0, Copyright (C) 2018 Genymobile, Copyright (C) 2018-2026
+Romain Vimont). Rewritten in Kotlin and reduced. See LICENSES/Apache-2.0.txt.
+
+Libraries in the app:
+- libadb-android and spake2-java by Muntashir Al-Islam, used under the Apache
+  License 2.0 option of their dual licence
+- WebRTC (io.github.webrtc-sdk:android): BSD 3-Clause, Copyright (c) 2011 The
+  WebRTC project authors; packaging under the MIT License
+- Conscrypt, AndroidX, Jetpack Compose, Kotlin and kotlinx.coroutines: Apache
+  License 2.0
+- Bouncy Castle: MIT-style licence, Copyright (c) 2000-2026 The Legion of the
+  Bouncy Castle Inc.

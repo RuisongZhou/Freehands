@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Freehands</string>
+    <string name="service_description">读取屏幕上的控件，并按你的指令点击、滑动和输入文字。密码框的内容不会被读取。连按三次音量下键可立即停止。</string>
+</resources>

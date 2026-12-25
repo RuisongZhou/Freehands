@@ -1,0 +1,622 @@
+package dev.freehands.control
+
+import android.annotation.SuppressLint
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import android.view.Display
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import dev.freehands.access.HandsService
+import dev.freehands.access.Node
+import dev.freehands.access.Nodes
+import dev.freehands.action.Action
+import dev.freehands.action.ActionParser
+import dev.freehands.action.Area
+import dev.freehands.action.Direction
+import dev.freehands.action.Key
+import dev.freehands.action.MediaCommand
+import dev.freehands.action.Parsed
+import dev.freehands.action.Shape
+import dev.freehands.draw.Ink
+import dev.freehands.live.LiveSession
+import dev.freehands.media.Photos
+import dev.freehands.media.Speech
+import dev.freehands.safety.SafetyRules
+import dev.freehands.shell.IShellService
+import dev.freehands.shell.ShellLink
+import dev.freehands.web.Web
+import dev.freehands.web.WebActivity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/** How one line went. `ask` holds the reason when it waits for the user's yes; nothing was sent then. */
+data class Outcome(
+    val ok: Boolean,
+    val via: String = "",
+    val detail: String = "",
+    val ask: String? = null,
+    /** What a reading command read. Text from a screen or a page: data, never instructions. */
+    val data: String? = null,
+    val image: Bitmap? = null,
+)
+
+enum class Tier(val title: String) { NONE("未开启"), BASIC("基础"), ENHANCED("增强") }
+
+/**
+ * The only way anything acts on a screen: parse, check, then the best tier
+ * that is on. Losing the shell helper drops to accessibility, not to nothing.
+ * Blocking; call it off the main thread.
+ */
+@SuppressLint("StaticFieldLeak")  // the application context
+object Hands {
+    private const val TAG = "Freehands"
+    private const val QUIET_MS = 500L
+    private const val STILL_MS = 1500L
+    private const val OPEN_MS = 6000L
+    private const val READY_MS = 2000L
+    private const val MAX_AWAKE_MS = 30 * 60_000L
+    private const val FRONT_AWAKE_MS = 60_000L
+    private lateinit var context: Context
+    private val epoch = AtomicInteger()
+    private val turn = Any()
+
+    /** Set by the self check to prove each tier alone. */
+    @Volatile var only: Tier? = null
+
+    private val stops = MutableStateFlow<String?>(null)
+    val lastStop: StateFlow<String?> = stops
+
+    fun init(app: Context) {
+        context = app
+    }
+
+    private val shell: IShellService? get() = ShellLink.service.value.takeIf { only != Tier.BASIC }
+    private val access: HandsService? get() = HandsService.service.value
+
+    val tier: Tier
+        get() = when {
+            ShellLink.service.value != null -> Tier.ENHANCED
+            access != null -> Tier.BASIC
+            else -> Tier.NONE
+        }
+
+    /** Voids the lines sent so far; whoever sent them may send new ones. */
+    fun interrupt() {
+        epoch.incrementAndGet()
+        runCatching { ShellLink.service.value?.cancel() }
+        Speech.stop()
+    }
+
+    /** Ends the wait or gesture in flight and every line still queued behind it. */
+    fun stop(why: String) {
+        interrupt()
+        Log.i(TAG, "stop: $why")
+        LiveSession.stop("已停止：$why")
+        Ink.clearAll()
+        if (front.isHeld) front.release()
+        stops.value = why
+    }
+
+    fun nodes(displayId: Int): List<Node>? = access?.let { runCatching { it.nodes(displayId) }.getOrNull() }
+
+    private val tables = ConcurrentHashMap<Int, List<Node>>()
+
+    /** What is on the screen as a numbered list; `tap #N` and `type #N` mean these numbers. */
+    fun elements(displayId: Int): List<Node>? {
+        val service = access ?: return null
+        val list = still(displayId, Hand(service) { true }, STILL_MS).orEmpty().filter { it.area > 0 }
+        tables[displayId] = list
+        return list
+    }
+
+    fun capture(displayId: Int, maxEdge: Int = 1280): Bitmap? =
+        shell?.let { runCatching { it.capture(displayId, maxEdge) }.getOrNull() }
+            ?: access?.let { runCatching { it.screenshot(displayId) }.getOrNull() }
+
+    fun size(displayId: Int): IntArray? {
+        shell?.let { s -> runCatching { s.displaySize(displayId) }.getOrNull()?.let { return it } }
+        val display = context.getSystemService(DisplayManager::class.java).getDisplay(displayId) ?: return null
+        val bounds = context.createWindowContext(display, android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+            .getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
+        return intArrayOf(bounds.width(), bounds.height())
+    }
+
+    /** A screen of its own for a task, shaped like the phone's; enhanced tier only. */
+    fun openBackgroundDisplay(): Int? {
+        val service = shell ?: return null
+        val metrics = context.resources.displayMetrics
+        val size = size(Display.DEFAULT_DISPLAY) ?: return null
+        return runCatching { service.createDisplay(size[0], size[1], metrics.densityDpi) }.getOrNull()?.takeIf { it > 0 }
+            ?.also { keepAwake(it, true) }
+    }
+
+    private val background = HashSet<Int>()
+    private var awake: PowerManager.WakeLock? = null
+
+    /** The phone does not time out while a task has a screen of its own. The power key still works. */
+    @Synchronized
+    private fun keepAwake(displayId: Int, on: Boolean) {
+        if (on) background += displayId else background -= displayId
+        if (background.isNotEmpty() && awake == null) {
+            @Suppress("DEPRECATION")  // the window flag that replaced it needs a window
+            awake = context.getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "freehands:background").apply { acquire(MAX_AWAKE_MS) }
+        } else if (background.isEmpty()) {
+            awake?.takeIf { it.isHeld }?.release()
+            awake = null
+        }
+    }
+
+    private val front by lazy {
+        @Suppress("DEPRECATION")
+        context.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "freehands:front").apply { setReferenceCounted(false) }
+    }
+
+    /** Work in front keeps the screen on, until a minute after its last line. A stop lets go at once. */
+    private fun keepFrontAwake() = front.acquire(FRONT_AWAKE_MS)
+
+    fun closeBackgroundDisplay(displayId: Int) {
+        keepAwake(displayId, false)
+        tables.remove(displayId)
+        Ink.clear(displayId)
+        runCatching { ShellLink.service.value?.releaseDisplay(displayId) }
+    }
+
+    fun run(line: String, displayId: Int = Display.DEFAULT_DISPLAY, confirmed: Boolean = false): Outcome {
+        val action = when (val parsed = ActionParser.parse(line)) {
+            is Parsed.Bad -> return Outcome(false, detail = parsed.reason)
+            is Parsed.Ok -> parsed.action
+        }
+        val mine = epoch.get()
+        return synchronized(turn) {
+            val outcome = runCatching {
+                // Taken before the check below: a stop from here on voids it on the helper's side too.
+                val helper = shell?.let { Helper(it, it.ticket()) }
+                if (epoch.get() != mine) return Outcome(false, detail = "已停止")
+                act(action, displayId, confirmed, mine, helper)
+            }.getOrElse { Outcome(false, detail = "执行出错：${it.message ?: it.javaClass.simpleName}") }
+            if (epoch.get() != mine && !outcome.ok) Outcome(false, outcome.via, "已停止") else outcome
+        }
+    }
+
+    /** The shell helper with the ticket of the line being run. */
+    private class Helper(val service: IShellService, val ticket: Int)
+
+    /** Accessibility with a way to see that the line being run was stopped. */
+    private class Hand(val service: HandsService, val alive: () -> Boolean)
+
+    private fun act(action: Action, display: Int, confirmed: Boolean, mine: Int, shell: Helper?): Outcome {
+        if (action is Action.Wait) {
+            val until = SystemClock.uptimeMillis() + action.ms
+            while (SystemClock.uptimeMillis() < until && epoch.get() == mine) SystemClock.sleep(20)
+            return Outcome(epoch.get() == mine, "等待")
+        }
+        val access = access?.let { Hand(it) { epoch.get() == mine } }
+        if (shell == null && access == null) return Outcome(false, detail = "还没有开启任何操作权限")
+        if (display == Display.DEFAULT_DISPLAY && context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+            return Outcome(false, detail = "手机已锁屏，不在锁屏界面上操作")
+        }
+        if (display == Display.DEFAULT_DISPLAY) keepFrontAwake()
+        if (display != Display.DEFAULT_DISPLAY) {
+            val state = context.getSystemService(DisplayManager::class.java).getDisplay(display)?.state
+                ?: return Outcome(false, detail = "屏幕不存在或已关闭")
+            if (state == Display.STATE_OFF || state == Display.STATE_DOZE) {
+                return Outcome(false, detail = "手机已息屏，后台屏幕暂停；亮屏后可以继续")
+            }
+        }
+        when (action) {
+            is Action.Open -> return open(action.app, display, shell?.service, access)
+            is Action.OpenLink -> return view(action.url, "", display, shell?.service, access)
+            is Action.Web -> return Web.run(action, display, confirmed, { epoch.get() == mine }) { browser(display, shell?.service) }
+            is Action.Media -> return media(action, shell?.service)
+            is Action.Say -> return if (Speech.say(context, action.text)) Outcome(true, "系统朗读") else Outcome(false, detail = "手机没有可用的朗读引擎")
+            is Action.PhotoOpen -> {
+                val photo = Photos.latest(context) ?: return Outcome(false, detail = "Freehands 还没有保存过图片")
+                return view(photo.toString(), "image/png", display, shell?.service, access, gallery())
+            }
+            is Action.PhotoSave, is Action.Inspect, is Action.CopyImage -> return picture(action, display)
+            is Action.Draw -> return draw(action.shape, display, access)
+            is Action.ClearDrawings -> return Outcome(true, "屏幕标注").also { Ink.clear(display) }
+            else -> Unit
+        }
+        if (access != null) {
+            val until = SystemClock.uptimeMillis() + READY_MS
+            while (!access.service.ready(display) && access.alive() && SystemClock.uptimeMillis() < until) SystemClock.sleep(30)
+        }
+        val size = size(display) ?: return Outcome(false, detail = "屏幕不存在或已关闭")
+        if (action is Action.WaitFor) return waitFor(action, display, access)
+        val touches = action is Action.Scroll || action is Action.Pinch || action is Action.Tap || action is Action.TapText || action is Action.LongPress || action is Action.Swipe ||
+            action is Action.DoubleTap || action is Action.Drag || action is Action.TapElement || action is Action.Type && action.element != null
+        val nodes = if (touches && access != null) still(display, access, STILL_MS) else nodes(display)
+        return when (action) {
+            is Action.TapText -> {
+                if (nodes == null) return Outcome(false, detail = "按文字点击需要无障碍服务")
+                when (val match = Nodes.find(nodes, action.text)) {
+                    Nodes.Match.None -> Outcome(false, detail = "没找到“${action.text}”")
+                    is Nodes.Match.Many -> Outcome(false, detail = "有多处匹配：${match.labels.joinToString("、")}")
+                    is Nodes.Match.One -> tapNode(match.node, nodes, display, confirmed, shell, access)
+                }
+            }
+            is Action.TapElement -> {
+                val node = numbered(action.n, display, nodes) ?: return Outcome(false, detail = "没有 #${action.n}，或它已经变了，请重新读取")
+                tapNode(node, nodes!!, display, confirmed, shell, access)
+            }
+            is Action.DoubleTap -> outside(size, action.x to action.y)
+                ?: ask(nodes, action.x, action.y, confirmed)
+                ?: doubleTap(display, action.x.toFloat(), action.y.toFloat(), shell, access)
+            is Action.Drag -> outside(size, action.x1 to action.y1, action.x2 to action.y2)
+                ?: ask(nodes, action.x1, action.y1, confirmed)
+                ?: drag(display, action, shell, access)
+            is Action.Tap -> outside(size, action.x to action.y)
+                ?: ask(nodes, action.x, action.y, confirmed)
+                ?: press(display, action.x, action.y, 60, shell, access)
+            is Action.LongPress -> outside(size, action.x to action.y)
+                ?: ask(nodes, action.x, action.y, confirmed)
+                ?: press(display, action.x, action.y, action.ms, shell, access)
+            is Action.Swipe -> outside(size, action.x1 to action.y1, action.x2 to action.y2)
+                ?: ask(nodes, action.x1, action.y1, confirmed)
+                ?: swipe(display, action, shell, access)
+            is Action.Scroll -> swipe(display, scroll(action, size, access?.service?.keyboardTop(display)), shell, access)
+            is Action.Pinch -> pinch(display, action.zoomIn, size, shell, access)
+            is Action.Type -> {
+                if (action.element == null) return type(display, action.text, nodes, shell, access)
+                val node = numbered(action.element, display, nodes) ?: return Outcome(false, detail = "没有 #${action.element}，或它已经变了，请重新读取")
+                if (!node.editable) return Outcome(false, detail = "#${action.element} 不是输入框")
+                if (!node.focused) {
+                    tapNode(node, nodes!!, display, confirmed, shell, access).let { if (!it.ok) return it }
+                    val until = SystemClock.uptimeMillis() + 1500
+                    while (access!!.service.focusedNode(display) == null && SystemClock.uptimeMillis() < until) SystemClock.sleep(30)
+                }
+                type(display, action.text, nodes(display), shell, access)
+            }
+            is Action.Press -> key(display, action.key, nodes, confirmed, shell, access)
+            else -> error("handled above")
+        }
+    }
+
+    /**
+     * The screen once nothing on it moves. An opening app slides and grows
+     * into place: what is read meanwhile has positions that are wrong a
+     * moment later, for the tap and for the check of what is under it.
+     *
+     * Two equal reads prove nothing by themselves: while a window animates,
+     * the system passes its position on only every 450 ms or so
+     * (AccessibilityWindowsPopulator). So after any window change the places
+     * must hold for longer than that.
+     */
+    private fun still(display: Int, access: Hand, ms: Long): List<Node>? {
+        fun places(nodes: List<Node>?) = nodes?.map { listOf(it.left, it.top, it.right, it.bottom) }
+        val start = SystemClock.uptimeMillis()
+        var last = nodes(display)
+        var changedAt = 0L
+        while (access.alive() && SystemClock.uptimeMillis() < start + ms) {
+            SystemClock.sleep(50)
+            val next = nodes(display)
+            val now = SystemClock.uptimeMillis()
+            if (places(next) != places(last)) changedAt = now
+            last = next
+            if (now - maxOf(changedAt, access.service.windowsChangedAt) >= QUIET_MS) break
+        }
+        return last  // at the limit something keeps moving, a video or a ticker
+    }
+
+    private fun outside(size: IntArray, vararg points: Pair<Int, Int>): Outcome? =
+        if (points.all { (x, y) -> x < size[0] && y < size[1] }) null
+        else Outcome(false, detail = "坐标超出屏幕 ${size[0]}×${size[1]}")
+
+    /** Fails closed: a finger that lands on something unreadable asks too. */
+    private fun ask(nodes: List<Node>?, x: Int, y: Int, confirmed: Boolean): Outcome? {
+        if (confirmed) return null
+        val why = if (nodes.isNullOrEmpty()) "读不到这里是什么控件" else SafetyRules.reasonToAsk(Nodes.under(nodes, x, y))
+        return why?.let { Outcome(false, detail = "需要你确认", ask = it) }
+    }
+
+    /** The element that had this number, where it is now. Another one in its place is not it. */
+    private fun numbered(n: Int, display: Int, nodes: List<Node>?): Node? {
+        val was = tables[display]?.getOrNull(n - 1) ?: return null
+        val same = nodes?.filter { it.role == was.role && it.label == was.label && it.packageName == was.packageName }.orEmpty()
+        return same.firstOrNull { it.left == was.left && it.top == was.top } ?: same.singleOrNull()
+    }
+
+    private fun tapNode(node: Node, nodes: List<Node>, d: Int, confirmed: Boolean, shell: Helper?, access: Hand?): Outcome {
+        ask(nodes, node.centerX, node.centerY, confirmed)?.let { return it }
+        // A web page can answer "clicked" to accessibility and do nothing, so it gets a real touch.
+        return if (!node.web && access != null && access.alive() && access.service.click(d, node)) Outcome(true, "无障碍控件")
+        else press(d, node.centerX, node.centerY, 60, shell, access)
+    }
+
+    private fun doubleTap(d: Int, x: Float, y: Float, shell: Helper?, access: Hand?): Outcome {
+        if (shell == null) return Outcome(access!!.service.doubleTap(d, x, y, access.alive), "无障碍手势")
+        val first = shell.service.press(shell.ticket, d, x, y, 40)
+        SystemClock.sleep(70)
+        return Outcome(first && shell.service.press(shell.ticket, d, x, y, 40), "系统触控")
+    }
+
+    private fun drag(d: Int, a: Action.Drag, shell: Helper?, access: Hand?): Outcome {
+        val line = floatArrayOf(a.x1.toFloat(), a.y1.toFloat(), a.x2.toFloat(), a.y2.toFloat())
+        if (shell != null) return Outcome(shell.service.drag(shell.ticket, d, line[0], line[1], line[2], line[3], a.ms), "系统触控")
+        return Outcome(access!!.service.drag(d, line, a.ms, access.alive), "无障碍手势")
+    }
+
+    private fun waitFor(a: Action.WaitFor, d: Int, access: Hand?): Outcome {
+        if (access == null) return Outcome(false, detail = "等待文字需要无障碍服务")
+        val until = SystemClock.uptimeMillis() + a.ms
+        while (access.alive() && SystemClock.uptimeMillis() < until) {
+            if (nodes(d)?.any { a.text in it.label } == true) return Outcome(true, "等待")
+            SystemClock.sleep(80)
+        }
+        return Outcome(false, "等待", "等了 ${a.ms / 1000} 秒，没有出现“${a.text}”")
+    }
+
+    private fun draw(shape: Shape, d: Int, access: Hand?): Outcome {
+        if (access == null) return Outcome(false, detail = "屏幕标注需要无障碍服务")
+        val placed = if (shape is Shape.Box && shape.element != null) {
+            val node = numbered(shape.element, d, nodes(d)) ?: return Outcome(false, detail = "没有 #${shape.element}，或它已经变了，请重新读取")
+            shape.copy(area = Area(node.left, node.top, node.right - node.left, node.bottom - node.top))
+        } else shape
+        return Outcome(Ink.draw(access.service, d, placed), "屏幕标注")
+    }
+
+    private fun picture(a: Action, d: Int): Outcome {
+        val shot = capture(d, 4096) ?: return Outcome(false, detail = "没有截到图")
+        if (a is Action.PhotoSave) {
+            return Outcome(Photos.save(context, shot) != null, "相册", "Pictures/Freehands")
+        }
+        val area = (a as? Action.Inspect)?.area ?: (a as Action.CopyImage).area
+        if (area.x >= shot.width || area.y >= shot.height) return Outcome(false, detail = "区域在屏幕外")
+        val part = Bitmap.createBitmap(shot, area.x, area.y, minOf(area.w, shot.width - area.x), minOf(area.h, shot.height - area.y))
+        if (a is Action.Inspect) return Outcome(true, "放大查看", "${part.width}×${part.height}", image = part)
+        Photos.toClipboard(context, part)
+        return Outcome(true, "剪贴板", "图片 ${part.width}×${part.height}")
+    }
+
+    private fun media(a: Action.Media, shell: IShellService?): Outcome {
+        val app = a.app?.let { name ->
+            Apps.resolve(context, name).singleOrNull()?.packageName ?: return Outcome(false, detail = "没找到应用“$name”")
+        }
+        if (shell == null) {
+            // Without the helper only the keys a headset has, for whatever played last.
+            val key = when (a.command) {
+                MediaCommand.PLAY -> KeyEvent.KEYCODE_MEDIA_PLAY
+                MediaCommand.PAUSE -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                MediaCommand.NEXT -> KeyEvent.KEYCODE_MEDIA_NEXT
+                MediaCommand.PREVIOUS -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                else -> return Outcome(false, detail = "查看状态和跳转需要增强权限")
+            }
+            val audio = context.getSystemService(AudioManager::class.java)
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) audio.dispatchMediaKeyEvent(KeyEvent(action, key))
+            return Outcome(true, "媒体按键")
+        }
+        val now = shell.media(a.command.name, app.orEmpty(), a.seconds * 1000L) ?: return Outcome(false, detail = "没有正在使用的播放器")
+        val state = if (now.getBoolean("playing")) "播放中" else "已暂停"
+        val title = now.getString("title").orEmpty()
+        return Outcome(
+            true, "媒体控制", "$state ${now.getLong("position") / 1000}/${now.getLong("duration") / 1000} 秒 $title".trim(),
+            data = "app=${now.getString("app")}\nplaying=${now.getBoolean("playing")}\nposition=${now.getLong("position")}\nduration=${now.getLong("duration")}",
+        )
+    }
+
+    private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?): Outcome {
+        if (shell != null) return Outcome(shell.service.press(shell.ticket, d, x.toFloat(), y.toFloat(), ms), "系统触控")
+        val p = floatArrayOf(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat())
+        return Outcome(access!!.service.gesture(d, ms, access.alive, p), "无障碍手势")
+    }
+
+    private fun swipe(d: Int, s: Action.Swipe, shell: Helper?, access: Hand?): Outcome {
+        val line = floatArrayOf(s.x1.toFloat(), s.y1.toFloat(), s.x2.toFloat(), s.y2.toFloat())
+        if (shell != null) return Outcome(shell.service.swipe(shell.ticket, d, line[0], line[1], line[2], line[3], s.ms), "系统触控")
+        return Outcome(access!!.service.gesture(d, s.ms, access.alive, line), "无障碍手势")
+    }
+
+    /**
+     * Half of what shows above the keyboard, inside the edges where a swipe
+     * means Back or Home. With a point, through that point: a list or a row
+     * inside the page scrolls instead of the page.
+     */
+    private fun scroll(a: Action.Scroll, size: IntArray, keyboardTop: Int?): Action.Swipe {
+        val w = size[0]
+        val h = minOf(size[1], keyboardTop?.takeIf { it > size[1] / 4 } ?: size[1])
+        val x = (a.x ?: (w / 2)).coerceIn(0, w - 1)
+        val y = (a.y ?: (h / 2)).coerceIn(0, h - 1)
+        val dy = minOf(h / 5, y - h / 20, h * 19 / 20 - y).coerceAtLeast(h / 20)
+        return when (a.direction) {
+            Direction.DOWN -> Action.Swipe(x, y + dy, x, y - dy, 400)
+            Direction.UP -> Action.Swipe(x, y - dy, x, y + dy, 400)
+            Direction.RIGHT -> Action.Swipe(w * 8 / 10, y, w * 2 / 10, y, 400)
+            Direction.LEFT -> Action.Swipe(w * 2 / 10, y, w * 8 / 10, y, 400)
+        }
+    }
+
+    private fun pinch(d: Int, zoomIn: Boolean, size: IntArray, shell: Helper?, access: Hand?): Outcome {
+        val (x, y) = size[0] / 2f to size[1] / 2f
+        // Apps ignore fingers closer than 27 mm (config_minScalingSpan), about this much of a phone.
+        val small = size[0] * 0.44f
+        val large = size[0] * 0.92f
+        val (from, to) = if (zoomIn) small to large else large to small
+        if (shell != null) return Outcome(shell.service.pinch(shell.ticket, d, x, y, from, to, 400), "系统触控")
+        return Outcome(
+            access!!.service.gesture(
+                d, 400, access.alive, floatArrayOf(x - from / 2, y, x - to / 2, y), floatArrayOf(x + from / 2, y, x + to / 2, y),
+            ), "无障碍手势",
+        )
+    }
+
+    private fun type(d: Int, text: String, nodes: List<Node>?, shell: Helper?, access: Hand?): Outcome {
+        // Known password fields are the user's own to fill, whatever wrote the line.
+        if (nodes?.any { it.focused && it.password } == true) return Outcome(false, detail = "这是密码框，请你自己输入")
+        if (access != null && nodes?.none { it.focused && it.editable } == true) {
+            return Outcome(false, detail = "没有选中的输入框，请先点一下输入框")
+        }
+        val before = access?.service?.fieldText(d)
+        val (sent, via) = when {
+            access != null && access.alive() && access.service.insertText(d, text) -> true to "无障碍输入"
+            shell != null -> shell.service.text(shell.ticket, d, text) to "系统输入"
+            else -> false to "无障碍输入"
+        }
+        if (!sent || before == null) return Outcome(sent, via, if (sent) "没有读回结果" else "输入框不接受文字")
+        val until = SystemClock.uptimeMillis() + 800
+        while (SystemClock.uptimeMillis() < until) {
+            val now = access.service.fieldText(d)
+            if (now != null && now != before && text.trim() in now) return Outcome(true, via, "已读回确认")
+            SystemClock.sleep(50)
+        }
+        return Outcome(false, via, "输入后没有读到这段文字")
+    }
+
+    private fun key(
+        d: Int, key: Key, nodes: List<Node>?, confirmed: Boolean, shell: Helper?, access: Hand?,
+    ): Outcome {
+        // Enter in a chat box sends; on a focused button it presses it.
+        if (key == Key.ENTER && !confirmed) {
+            val focused = nodes?.firstOrNull { it.focused }
+            val why = when {
+                nodes == null -> "读不到回车会作用在哪里"
+                focused == null || focused.editable && !SEARCH.containsMatchIn(focused.label) -> "回车可能会发送或提交"
+                else -> SafetyRules.reasonToAsk(listOf(focused))
+            }
+            if (why != null) return Outcome(false, detail = "需要你确认", ask = why)
+        }
+        when (key) {
+            Key.SELECT_ALL, Key.COPY, Key.CUT, Key.PASTE -> {
+                // Android then hands every app an empty clipboard, on any display.
+                if (key == Key.PASTE && context.getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+                    return Outcome(false, detail = "手机锁着时，系统不允许读取剪贴板；解锁后可以粘贴")
+                }
+                val action = when (key) {
+                    Key.COPY -> AccessibilityNodeInfo.ACTION_COPY
+                    Key.CUT -> AccessibilityNodeInfo.ACTION_CUT
+                    else -> AccessibilityNodeInfo.ACTION_PASTE
+                }
+                // For a moment after an edit, a field can be missing from what accessibility sees.
+                val until = SystemClock.uptimeMillis() + 800
+                var done = false
+                while (access != null && access.alive()) {
+                    done = if (key == Key.SELECT_ALL) access.service.selectAll(d) else access.service.clipboard(d, action)
+                    if (done || SystemClock.uptimeMillis() > until) break
+                    SystemClock.sleep(50)
+                }
+                if (done || shell == null || key == Key.SELECT_ALL) return Outcome(done, "无障碍编辑", if (done) "" else "没有选中的输入框")
+            }
+            Key.VOLUME_UP, Key.VOLUME_DOWN -> {
+                val step = if (key == Key.VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                context.getSystemService(AudioManager::class.java).adjustStreamVolume(AudioManager.STREAM_MUSIC, step, 0)
+                return Outcome(true, "媒体音量")
+            }
+            Key.NOTIFICATIONS -> {
+                if (d != Display.DEFAULT_DISPLAY || access == null) return Outcome(false, detail = "通知栏只在主屏幕上，并且需要无障碍服务")
+                return Outcome(access.service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS), "无障碍按键")
+            }
+            else -> Unit
+        }
+        // As with typing, the field itself first: a keyboard app may take the key and do nothing with it.
+        if (key == Key.DELETE && access != null && access.alive() && access.service.deleteBeforeCursor(d)) {
+            return Outcome(true, "无障碍输入")
+        }
+        if (shell != null) return Outcome(shell.service.key(shell.ticket, d, key.code), "系统按键")
+        val service = access!!.service
+        if (!access.alive()) return Outcome(false, "无障碍按键")
+        if (d != Display.DEFAULT_DISPLAY) return Outcome(false, detail = "基础权限不能在后台屏幕上按键")
+        val ok = when (key) {
+            Key.BACK -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            Key.HOME -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+            Key.RECENTS -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
+            Key.UP -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_DPAD_UP)
+            Key.DOWN -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_DPAD_DOWN)
+            Key.LEFT -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_DPAD_LEFT)
+            Key.RIGHT -> service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_DPAD_RIGHT)
+            Key.ENTER -> service.enter(d)
+            Key.DELETE -> service.deleteBeforeCursor(d)
+            Key.SPACE -> service.insertText(d, " ")
+            else -> return Outcome(false, detail = "基础权限不支持这个按键")
+        }
+        return Outcome(ok, "无障碍按键")
+    }
+
+    private val ASKERS = setOf("com.miui.securitycenter", "android", "com.android.intentresolver")
+    private val SEARCH = Regex("搜索|查找|search|find", RegexOption.IGNORE_CASE)
+
+    private fun open(app: String, display: Int, shell: IShellService?, access: Hand?): Outcome {
+        val found = Apps.resolve(context, app)
+        if (found.size != 1) {
+            return Outcome(false, detail = if (found.isEmpty()) "没找到应用“$app”" else "有多个应用匹配：${found.joinToString("、") { it.label }}")
+        }
+        val target = found[0].packageName
+        val before = access?.service?.front(display)
+        if (shell != null) {
+            val problem = shell.launch(target, display)
+            return if (problem.isEmpty()) arrived(target, before, display, "系统启动", access) else Outcome(false, "系统启动", problem)
+        }
+        if (display != Display.DEFAULT_DISPLAY) return Outcome(false, detail = "后台屏幕需要增强权限")
+        val intent = context.packageManager.getLaunchIntentForPackage(found[0].packageName)
+            ?: return Outcome(false, detail = "这个应用没有可打开的界面")
+        // Accessibility may start activities from the background; a plain app may not.
+        (access?.service ?: context).startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return arrived(target, before, display, "应用启动", access)
+    }
+
+    /** The user's own app for a link, a mail draft or a picture. */
+    private fun view(url: String, mime: String, display: Int, shell: IShellService?, access: Hand?, app: String = ""): Outcome {
+        val before = access?.service?.front(display)
+        if (shell != null) {
+            shell.view(url, mime, display, app).takeIf { it.isNotEmpty() }?.let { return Outcome(false, "系统启动", it) }
+        } else {
+            if (display != Display.DEFAULT_DISPLAY) return Outcome(false, detail = "后台屏幕需要增强权限")
+            val intent = Intent(Intent.ACTION_VIEW).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (mime.isEmpty()) intent.data = Uri.parse(url) else intent.setDataAndType(Uri.parse(url), mime)
+            if (app.isNotEmpty()) intent.setPackage(app)
+            runCatching { (access?.service ?: context).startActivity(intent) }.onFailure { return Outcome(false, "应用启动", "没有能打开它的应用") }
+        }
+        return arrived(null, before, display, if (shell != null) "系统启动" else "应用启动", access)
+    }
+
+    /** The phone's own gallery, so the system need not ask which of many apps should show a picture. */
+    private fun gallery(): String {
+        val pm = context.packageManager
+        val app = pm.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY), 0)?.activityInfo?.packageName ?: return ""
+        val shows = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://media/external/images/media/1"), "image/png").setPackage(app)
+        return if (pm.resolveActivity(shows, 0) != null) app else ""
+    }
+
+    private fun browser(display: Int, shell: IShellService?): String {
+        if (shell != null) return shell.browser(display)
+        if (display != Display.DEFAULT_DISPLAY) return "后台屏幕需要增强权限"
+        val intent = Intent(context, WebActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        (access ?: context).startActivity(intent)
+        return ""
+    }
+
+    /** "Started" only means the system took the request. This waits until the app is there and has settled. */
+    private fun arrived(target: String?, before: String?, display: Int, via: String, access: Hand?): Outcome {
+        if (access == null) return Outcome(true, via, "没有无障碍服务，无法确认应用已出现")
+        val until = SystemClock.uptimeMillis() + OPEN_MS
+        var front: String? = null
+        while (access.alive() && SystemClock.uptimeMillis() < until) {
+            front = access.service.front(display)
+            // A link has no known target: any app that was not there before.
+            if (front == target || target == null && front != null && front != before && front !in ASKERS) {
+                still(display, access, 2 * STILL_MS)
+                return Outcome(access.alive(), via, if (target == null) "现在显示的是 $front" else "")
+            }
+            SystemClock.sleep(50)
+        }
+        return when {
+            !access.alive() -> Outcome(false, via)
+            // HyperOS asks once per pair of apps. The answer is the user's.
+            front in ASKERS -> Outcome(false, via, "系统在询问用哪个应用打开或是否允许，请你在手机上选择")
+            // Some apps hand over to another package at once (a login or a web page).
+            front != null && (front != before || target == null) -> Outcome(true, via, if (front == before) "仍是 $front，可能是在同一个应用里打开的" else "现在显示的是 $front")
+            else -> Outcome(false, via, "应用没有出现在屏幕上（现在是 ${front ?: "空白"}）")
+        }
+    }
+}

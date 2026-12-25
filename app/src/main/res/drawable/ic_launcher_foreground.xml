@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The hand: its fingers are a sound wave, the lit one does the tapping. Same shape as docs/images/icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="53.5" android:pivotY="56.3" android:rotation="-10"
+        android:scaleX="0.86" android:scaleY="0.86" android:translateX="2.7" android:translateY="-2.3">
+        <path android:fillColor="#FFFFFF" android:pathData="M39.7,60H75.3A3.5,3.5 0 0 1 78.8,63.5V67C78.8,78 70.8,84 57.5,84C44.2,84 36.2,78 36.2,67V63.5A3.5,3.5 0 0 1 39.7,60Z" />
+        <path android:pathData="M51.8,32.7L51.8,52.8M63.2,36.7L63.2,52.8M74.6,46.2L74.6,52.8M23.8,57L29.4,70.5"
+            android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeWidth="8.4" />
+        <path android:pathData="M40.4,41.2L40.4,52.8"
+            android:strokeColor="#FFC94D" android:strokeLineCap="round" android:strokeWidth="8.4" />
+    </group>
+</vector>

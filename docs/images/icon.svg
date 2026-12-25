@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="18 18 72 72" role="img" aria-label="Freehands">
+  <defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="18" y1="12" x2="90" y2="96"><stop stop-color="#1DB89D"/><stop offset="1" stop-color="#06453F"/></linearGradient></defs>
+  <rect x="18" y="18" width="72" height="72" rx="18" fill="url(#g)"/>
+  <g transform="translate(56.2 54) rotate(-10) scale(.86) translate(-53.5 -56.3)" fill="none" stroke-width="8.4" stroke-linecap="round">
+    <path d="M39.7,60H75.3A3.5,3.5 0 0 1 78.8,63.5V67C78.8,78 70.8,84 57.5,84C44.2,84 36.2,78 36.2,67V63.5A3.5,3.5 0 0 1 39.7,60Z" fill="#fff"/>
+    <path d="M51.8,32.7L51.8,52.8M63.2,36.7L63.2,52.8M74.6,46.2L74.6,52.8M23.8,57L29.4,70.5" stroke="#fff"/>
+    <path d="M40.4,41.2L40.4,52.8" stroke="#FFC94D"/>
+  </g>
+</svg>

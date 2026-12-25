@@ -1,0 +1,269 @@
+package dev.freehands.access
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import android.view.accessibility.AccessibilityWindowInfo
+import dev.freehands.control.Hands
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/** The basic tier: everything here works with accessibility alone. */
+class HandsService : AccessibilityService() {
+    override fun onServiceConnected() {
+        mutable.value = this
+    }
+
+    override fun onDestroy() {
+        mutable.compareAndSet(this, null)
+        super.onDestroy()
+    }
+
+    /** When a window last came, went, moved or grew (uptime). */
+    @Volatile var windowsChangedAt = 0L
+        private set
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        windowsChangedAt = SystemClock.uptimeMillis()
+    }
+
+    override fun onInterrupt() = Unit
+
+    // Volume down three times within a second stops everything, whatever is on screen.
+    private val presses = ArrayDeque<Long>()
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            presses.addLast(SystemClock.uptimeMillis())
+            while (presses.size > 3) presses.removeFirst()
+            if (presses.size == 3 && presses.last() - presses.first() <= 1000) {
+                presses.clear()
+                Hands.stop("音量下键连按三次")
+            }
+        }
+        return false  // the volume still changes
+    }
+
+    // --------------------------------------------------------------- reading
+
+    /** Read afresh: the system's cache can go on showing a page the app has already replaced. */
+    private fun windows(displayId: Int): List<AccessibilityWindowInfo> {
+        clearCache()
+        return windowsOnAllDisplays[displayId].orEmpty().sortedByDescending { it.layer }
+    }
+
+    private fun roots(displayId: Int): List<AccessibilityNodeInfo> = windows(displayId).mapNotNull { it.root }
+
+    fun nodes(displayId: Int): List<Node> {
+        val out = ArrayList<Node>()
+        val rect = Rect()
+        fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean) {
+            if (out.size >= MAX_NODES || depth > MAX_DEPTH || !info.isVisibleToUser) return
+            info.getBoundsInScreen(rect)
+            val label = if (info.isPassword) "" else
+                (info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText } ?: info.contentDescription
+                    ?: info.hintText ?: "").toString()
+            if (label.isNotBlank() || info.isClickable || info.isEditable) {
+                out += Node(
+                    label.trim(), info.className?.toString()?.substringAfterLast('.').orEmpty(),
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    info.isClickable, info.isEditable, info.isPassword, typing && info.isFocused, info.packageName?.toString().orEmpty(), web,
+                )
+            }
+            val inPage = web || info.className?.endsWith("WebView") == true
+            for (i in 0 until info.childCount) info.getChild(i)?.let { walk(it, depth + 1, typing, inPage) }
+        }
+        windows(displayId).forEach { window -> window.root?.let { walk(it, 0, window.isFocused, false) } }
+        return out
+    }
+
+    /** A window here takes input. A starting app can be read a moment before that, and drops taps until then. */
+    fun ready(displayId: Int): Boolean = windows(displayId).any { it.isFocused }
+
+    /** Whose window takes input here. While none says it does, whose app is on top; null for an empty screen. */
+    fun front(displayId: Int): String? {
+        val all = windows(displayId)
+        val window = all.firstOrNull { it.isFocused }
+            ?: all.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        return window?.root?.packageName?.toString()
+    }
+
+    /** Where the keyboard starts on this display, or null when none is up. */
+    fun keyboardTop(displayId: Int): Int? = windows(displayId)
+        .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        ?.let { Rect().apply(it::getBoundsInScreen) }?.takeIf { it.height() > 0 }?.top
+
+    /**
+     * Only in the window that has the input focus. Every window remembers a
+     * focused view of its own: the reply box of a notification that was
+     * folded away long ago still claims one, above the app on screen.
+     */
+    private fun focusedField(displayId: Int): AccessibilityNodeInfo? =
+        windows(displayId).filter { it.isFocused }
+            .firstNotNullOfOrNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+
+    /** The field typing would go to, or null when none is known. */
+    fun focusedNode(displayId: Int): Node? = nodes(displayId).firstOrNull { it.focused && it.editable }
+
+    fun fieldText(displayId: Int): String? = focusedField(displayId)?.takeIf { !it.isPassword }?.let {
+        if (it.isShowingHintText) "" else it.text?.toString().orEmpty()
+    }
+
+    // ---------------------------------------------------------------- acting
+
+    /** Fingers as straight strokes, played by the system for as long as `alive` holds. */
+    fun gesture(displayId: Int, durationMs: Int, alive: () -> Boolean, vararg lines: FloatArray): Boolean =
+        play(displayId, durationMs, alive, lines.map { GestureDescription.StrokeDescription(path(it), 0, durationMs.toLong()) })
+
+    fun doubleTap(displayId: Int, x: Float, y: Float, alive: () -> Boolean): Boolean {
+        val point = path(floatArrayOf(x, y, x, y))
+        return play(displayId, 200, alive, listOf(0L, 120L).map { GestureDescription.StrokeDescription(point, it, 50) })
+    }
+
+    fun drag(displayId: Int, line: FloatArray, durationMs: Int, alive: () -> Boolean): Boolean {
+        val hold = GestureDescription.StrokeDescription(path(floatArrayOf(line[0], line[1], line[0], line[1])), 0, 650, true)
+        return play(displayId, 650, alive, listOf(hold)) &&
+            play(displayId, durationMs, alive, listOf(hold.continueStroke(path(line), 0, durationMs.toLong(), false)))
+    }
+
+    private fun path(line: FloatArray) = Path().apply { moveTo(line[0], line[1]); lineTo(line[2], line[3]) }
+
+    private fun play(
+        displayId: Int, durationMs: Int, alive: () -> Boolean, strokes: List<GestureDescription.StrokeDescription>,
+    ): Boolean {
+        val builder = GestureDescription.Builder().setDisplayId(displayId)
+        strokes.forEach(builder::addStroke)
+        val done = CountDownLatch(1)
+        val ok = AtomicBoolean()
+        if (!alive()) return false
+        val sent = dispatchGesture(builder.build(), object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { ok.set(true); done.countDown() }
+            override fun onCancelled(d: GestureDescription?) = done.countDown()
+        }, null)
+        val until = SystemClock.uptimeMillis() + durationMs + 3000
+        while (sent && SystemClock.uptimeMillis() < until) {
+            if (done.await(20, TimeUnit.MILLISECONDS)) return ok.get()
+            if (!alive()) {
+                cancelGesture(displayId)
+                return false
+            }
+        }
+        return false
+    }
+
+    /** A new gesture cancels the one in flight; this one touches nothing worth touching. */
+    private fun cancelGesture(displayId: Int) {
+        val dot = Path().apply { moveTo(0f, 0f) }
+        dispatchGesture(
+            GestureDescription.Builder().setDisplayId(displayId)
+                .addStroke(GestureDescription.StrokeDescription(dot, 0, 1)).build(), null, null,
+        )
+    }
+
+    /** Presses the element itself, so no window that slid over it can take the tap. */
+    fun click(displayId: Int, target: Node): Boolean {
+        val rect = Rect()
+        fun find(info: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            info.getBoundsInScreen(rect)
+            if (rect.left == target.left && rect.top == target.top && rect.right == target.right &&
+                rect.bottom == target.bottom && info.className?.endsWith(target.role) == true
+            ) return info
+            for (i in 0 until info.childCount) info.getChild(i)?.let { child -> find(child)?.let { return it } }
+            return null
+        }
+        var node = roots(displayId).firstNotNullOfOrNull(::find)
+        while (node != null) {
+            if (node.isClickable) return node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node = node.parent
+        }
+        return false
+    }
+
+    /** Puts text at the cursor of the focused field. */
+    fun insertText(displayId: Int, text: String): Boolean {
+        val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
+        val now = if (field.isShowingHintText) "" else field.text?.toString().orEmpty()
+        val a = field.textSelectionStart.takeIf { it in 0..now.length } ?: now.length
+        val b = field.textSelectionEnd.takeIf { it in 0..now.length } ?: now.length
+        val from = minOf(a, b)
+        return setText(field, now.replaceRange(from, maxOf(a, b), text), from + text.length)
+    }
+
+    /** The selection, or the character before the cursor. */
+    fun deleteBeforeCursor(displayId: Int): Boolean {
+        val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
+        val now = if (field.isShowingHintText) "" else field.text?.toString().orEmpty()
+        val a = field.textSelectionStart.takeIf { it in 0..now.length } ?: now.length
+        val b = field.textSelectionEnd.takeIf { it in 0..now.length } ?: now.length
+        val end = maxOf(a, b)
+        if (end == 0) return false
+        // Never select a range first: that raises the Cut/Copy bar over whatever is next to the field.
+        val start = if (a != b) minOf(a, b) else now.offsetByCodePoints(end, -1)
+        return setText(field, now.removeRange(start, end), start)
+    }
+
+    fun selectAll(displayId: Int): Boolean {
+        val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
+        val end = if (field.isShowingHintText) 0 else field.text?.length ?: 0
+        // Android answers "no" when exactly this is selected already.
+        if (field.textSelectionStart == 0 && field.textSelectionEnd == end) return true
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end)
+        })
+    }
+
+    /** Copy, cut or paste in the field that has the cursor. */
+    fun clipboard(displayId: Int, action: Int): Boolean =
+        focusedField(displayId)?.takeIf { !it.isPassword }?.performAction(action) == true
+
+    private fun setText(field: AccessibilityNodeInfo, text: String, cursor: Int): Boolean {
+        val set = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        })
+        if (set) field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+        })
+        return set
+    }
+
+    fun enter(displayId: Int): Boolean =
+        focusedField(displayId)?.performAction(AccessibilityAction.ACTION_IME_ENTER.id) == true
+
+    /** The system's own screenshot, no recording dialog. The platform allows about three a second. */
+    fun screenshot(displayId: Int): Bitmap? {
+        val done = CountDownLatch(1)
+        val result = AtomicReference<Bitmap?>()
+        takeScreenshot(displayId, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(shot: ScreenshotResult) {
+                shot.hardwareBuffer.use { buffer ->
+                    result.set(Bitmap.wrapHardwareBuffer(buffer, shot.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false))
+                }
+                done.countDown()
+            }
+            override fun onFailure(errorCode: Int) = done.countDown()
+        })
+        done.await(3, TimeUnit.SECONDS)
+        return result.get()
+    }
+
+    companion object {
+        private const val MAX_NODES = 1500
+        private const val MAX_DEPTH = 60
+        private val mutable = MutableStateFlow<HandsService?>(null)
+        val service: StateFlow<HandsService?> = mutable
+    }
+}

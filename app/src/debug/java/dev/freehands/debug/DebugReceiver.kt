@@ -1,0 +1,87 @@
+package dev.freehands.debug
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.provider.Settings
+import android.util.Log
+import dev.freehands.adb.AdbLink
+import dev.freehands.check.SelfCheck
+import dev.freehands.control.Hands
+import dev.freehands.shell.ShellGrant
+import dev.freehands.shell.ShellLink
+import java.io.File
+import kotlin.concurrent.thread
+
+/** Test hooks for scripts/e2e.sh. Debug builds only, and only adb holds the permission to call it. */
+class DebugReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val app = context.applicationContext
+        when (intent.action) {
+            "dev.freehands.debug.CHECK" -> thread {
+                val mode = SelfCheck.Mode.valueOf(intent.getStringExtra("mode")!!)
+                var bad = 0
+                SelfCheck(app) {
+                    if (!it.ok) bad++
+                    Log.i(TAG, "${if (it.ok) "PASS" else "FAIL"} ${it.name} ${it.ms}ms ${it.detail}")
+                }.run(mode)
+                Log.i(TAG, "DONE $mode failed=$bad")
+            }
+            "dev.freehands.debug.ATOMS" -> thread {
+                Atoms.start(app, intent.getStringExtra("suites").orEmpty().split(',').filter { it.isNotBlank() }, !intent.getBooleanExtra("background", false))
+            }
+            "dev.freehands.debug.GRANT" -> thread {
+                for (grant in ShellGrant.here) {
+                    Log.i(TAG, "GRANT ${grant.name} ${ShellLink.service.value?.grant(grant.name)?.ifEmpty { "ok" } ?: "no helper"}")
+                }
+                val facts = ShellLink.service.value?.diagnose()
+                facts?.keySet()?.sorted()?.forEach { Log.i(TAG, "SHELL $it=${facts.getBoolean(it)}") }
+                Log.i(TAG, "DONE GRANT")
+            }
+            // Does the helper outlive adbd? Turns all debugging off for a while, then USB back on.
+            "dev.freehands.debug.ADB_OFF" -> thread {
+                val settings = app.contentResolver
+                Settings.Global.putInt(settings, "adb_wifi_enabled", 0)
+                Settings.Global.putInt(settings, "adb_enabled", 0)
+                Thread.sleep(8000)
+                Log.i(TAG, "ADB_OFF helper=${ShellLink.service.value != null} tier=${Hands.tier} run=${Hands.run("press home")}")
+                Settings.Global.putInt(settings, "adb_enabled", 1)
+            }
+            // A real app on a background display; writes what that display shows to files/demo.png.
+            "dev.freehands.debug.DEMO" -> thread {
+                val display = Hands.openBackgroundDisplay() ?: return@thread Unit.also { Log.i(TAG, "DEMO no display") }
+                TestSite(app).use { site ->
+                    for (line in intent.getStringExtra("lines")!!.replace("{site}", site.url).split(';')) {
+                        if (line.trim() == "nodes") Hands.elements(display)?.forEachIndexed { i, n -> Log.i(TAG, "DEMO #${i + 1} $n") }
+                        else Log.i(TAG, "DEMO $line -> ${Hands.run(line.trim(), display)}")
+                    }
+                }
+                val file = File(app.filesDir, "demo.png")
+                Hands.capture(display)?.let { shot -> file.outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+                Log.i(TAG, "DEMO front=${Hands.nodes(0)?.firstOrNull()?.packageName} DONE")
+                Hands.closeBackgroundDisplay(display)
+            }
+            // A phone away from Wi-Fi with USB debugging kept on: wireless off, USB on.
+            "dev.freehands.debug.WIFI_OFF" -> thread {
+                Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 0)
+                Thread.sleep(4000)
+                Log.i(TAG, "WIFI_OFF helper=${ShellLink.service.value != null}")
+            }
+            "dev.freehands.debug.RESTORE" -> thread {
+                Log.i(TAG, "RESTORE ${AdbLink.restore(app) ?: "ok"} tier=${Hands.tier}")
+            }
+            // files/live.key goes into the Keystore and is deleted: a key in an intent could end up in a log.
+            "dev.freehands.debug.LIVE_KEY" -> File(app.filesDir, "live.key").let { file ->
+                if (file.exists()) dev.freehands.live.LiveKey.save(app, file.readText())
+                file.delete()
+                Log.i(TAG, "LIVE_KEY ${dev.freehands.live.LiveKey.has(app)}")
+            }
+            "dev.freehands.debug.LINE" -> thread {
+                Log.i(TAG, "LINE ${Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0))} tier=${Hands.tier}")
+            }
+        }
+    }
+
+    private companion object { const val TAG = "FreehandsTest" }
+}

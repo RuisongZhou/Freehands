@@ -1,0 +1,65 @@
+package dev.freehands
+
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.util.Log
+import dev.freehands.adb.AdbLink
+import dev.freehands.control.Hands
+import dev.freehands.control.StatusService
+import dev.freehands.shell.ShellLink
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class App : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Hands.init(this)
+        scope.launch {
+            // Show the notification with its Stop button for as long as the helper is on.
+            ShellLink.service.collect { if (it != null) StatusService.start(this@App) else StatusService.stop(this@App) }
+        }
+    }
+
+    companion object {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
+}
+
+/** After a restart the helper is gone; bring it back when the user allowed that. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED || !AdbLink.paired(context)) return
+        val app = context.applicationContext
+        val pending = goAsync()
+        App.scope.launch(Dispatchers.IO) {
+            try {
+                waitForWifi(app)
+                Log.i("Freehands", "restore after boot: ${AdbLink.restore(app) ?: "ok"}")
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    private fun waitForWifi(context: Context) {
+        val found = CountDownLatch(1)
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = found.countDown()
+        }
+        val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+        manager.registerNetworkCallback(wifi, callback)
+        try { found.await(20, TimeUnit.SECONDS) } finally { manager.unregisterNetworkCallback(callback) }
+    }
+}

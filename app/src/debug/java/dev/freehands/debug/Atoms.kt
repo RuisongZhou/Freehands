@@ -1,0 +1,434 @@
+package dev.freehands.debug
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.Display
+import dev.freehands.access.HandsService
+import dev.freehands.access.Node
+import dev.freehands.access.Nodes
+import dev.freehands.control.Hands
+import dev.freehands.live.LiveKey
+import dev.freehands.live.LiveService
+import dev.freehands.live.LiveSession
+import dev.freehands.live.LiveState
+import dev.freehands.control.Outcome
+import dev.freehands.media.Photos
+import dev.freehands.media.Speech
+import dev.freehands.shell.ShellLink
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.abs
+
+/**
+ * One quick functional check per ability, against what the target app, the
+ * test site or the pixels say. Results go to files/atoms.json as they come;
+ * scripts/test.py starts this and prints them.
+ */
+class Atoms(private val context: Context, private val display: Int) {
+    private class Skip(reason: String) : Exception(reason)
+
+    private val steps = JSONArray()
+    private val file = File(context.filesDir, "atoms.json")
+    private var suite = ""
+
+    private val suites: Map<String, () -> Unit> = linkedMapOf(
+        "触控" to ::touch, "文字" to ::text, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
+        "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online,
+        "实时" to ::live,
+    )
+
+    fun run(wanted: List<String>) {
+        file.delete()
+        val start = SystemClock.uptimeMillis()
+        for ((name, body) in suites) {
+            // Live costs money and sends the screen out: only when asked for by name.
+            if (if (wanted.isEmpty()) name == "实时" else name !in wanted) continue
+            suite = name
+            runCatching(body).onFailure { record("（中断）", "失败", it.toString(), 0) }
+            shot()
+        }
+        ShellLink.service.value?.forceStop(PROBE)
+        write(true, SystemClock.uptimeMillis() - start)
+    }
+
+    // -------------------------------------------------------------- abilities
+
+    private fun touch() {
+        page("基本")
+        step("按坐标点击") { val b = node("点我"); act("tap ${b.centerX} ${b.centerY}"); expect("taps", "1") }
+        step("按文字点击") { act("tap \"点我\""); expect("taps", "2") }
+        step("按编号点击") {
+            val n = Hands.elements(display).orEmpty().indexOfFirst { it.label == "点我" } + 1
+            check(n > 0) { "编号列表里没有按钮" }
+            act("tap #$n"); expect("taps", "3")
+        }
+        step("长按") { val b = node("长按我"); act("long ${b.centerX} ${b.centerY}"); expect("longs", "1") }
+        step("上下滚动") {
+            act("scroll down"); until("没有往下滚") { number("scrollY") > 200 }
+            val y = number("scrollY"); act("scroll up"); until("没有往上滚") { number("scrollY") < y }
+        }
+        step("双指缩放") { act("zoom in"); until("没有放大") { number("scale") > 1.3 } }
+        step("返回键") { act("press back"); expect("backs", "1") }
+        page("拖放")
+        step("长按拖放") {
+            val (a, b) = node("方块") to node("放到这里")
+            act("drag ${a.centerX} ${a.centerY} ${b.centerX} ${b.centerY}"); expect("drops", "1")
+        }
+    }
+
+    private fun text() {
+        page("基本")
+        step("输入中英文") { act("tap \"输入框\""); focused(); act("type \"Hi 牛肉饭\""); expect("text", "Hi 牛肉饭") }
+        step("删除") { act("press delete"); expect("text", "Hi 牛肉") }
+        step("全选、复制、粘贴") { unlocked(); act("press select_all"); act("press copy"); act("press select_all"); act("press delete"); expect("text", ""); act("press paste"); act("press paste"); expect("text", "Hi 牛肉Hi 牛肉") }
+        step("剪切") { act("press select_all"); act("press cut"); expect("text", "") }
+        step("按编号输入") {
+            val n = Hands.elements(display).orEmpty().indexOfFirst { it.editable && !it.password } + 1
+            act("type #$n \"编号\""); expect("text", "编号")
+        }
+        step("回车") { act("press enter", confirmed = true); expect("enters", "1") }
+        step("等待文字出现") { act("wait \"立即支付\"") }
+        step("付款先询问") { check(Hands.run("tap \"立即支付\"", display).ask != null) { "没有询问" } }
+    }
+
+    private fun controls() {
+        page("控件")
+        step("开关") { act("tap \"会员价\""); expect("switch", "true") }
+        step("下拉选择") { val box = node("规格"); act("tap ${box.centerX} ${box.centerY}"); act("wait \"特大份\""); act("tap \"特大份\""); expect("size", "特大份") }
+        step("滑块") {
+            val s = node("数量"); val y = s.centerY; val w = s.right - s.left
+            act("swipe ${s.left + 62} $y ${s.left + w * 3 / 4} $y 500"); until("滑块在 ${state("slider")}") { number("slider") in 60.0..90.0 }
+        }
+        step("对话框") { act("tap \"弹出对话框\""); act("wait \"预计 30 分钟送达\""); act("tap \"知道了\""); expect("dialog", "closed") }
+        step("左右滚动") { val row = node("分类 2"); act("scroll right ${row.centerX} ${row.centerY}"); until("没有横向滚动") { number("scrollX") > 200 } }
+    }
+
+    private fun pictures() {
+        page("图片")
+        step("看到图片内容") { until("看到的颜色是 ${seen()}") { seen() == 0 } }
+        step("滑到下一张") { val a = album(); act("swipe ${a.right - 100} ${a.centerY} ${a.left + 100} ${a.centerY} 200"); expect("picture", "2"); until("画面没有换") { seen() == 4 } }
+        step("双击放大") { val a = album(); act("double ${a.centerX} ${a.centerY}"); until("没有放大") { number("pictureZoom") >= 2 } }
+        step("双指缩小") { act("zoom out"); until("没有缩小") { number("pictureZoom") < 1.5 } }
+        step("放大查看局部") {
+            val a = album()
+            val out = Hands.run("inspect ${a.centerX - 100} ${a.centerY - 100} 200 200", display)
+            check(out.image?.width == 200 && second(out.image!!, 100, 100) == 4) { "局部图不对：${out.detail}" }
+        }
+        step("复制图片并粘贴") {
+            unlocked()
+            val a = album()
+            act("copy ${a.centerX - 150} ${a.centerY - 150} 300 300"); act("tap \"粘贴图片\""); expect("pasted", "300x300"); until("粘贴后画面不对") { seen() == 4 }
+        }
+        step("长按图片菜单") { val a = album(); act("long ${a.centerX} ${a.centerY}"); act("wait \"保存到相册\""); act("tap \"保存到相册\""); expect("pictureMenu", "0") }
+        var saved: Uri? = null
+        step("截图存进相册") {
+            until("菜单没有关上") { seen() == 4 }
+            val before = Photos.latest(context)
+            act("photo save")
+            saved = Photos.latest(context).takeIf { it != before }
+            val size = saved?.let { context.contentResolver.openInputStream(it)?.use { s -> android.graphics.BitmapFactory.decodeStream(s) } }
+            check(size != null && size.width == Hands.size(display)!![0]) { "相册里没有这张图" }
+        }
+        step("用系统相册打开") { act("photo open"); check(front() != PROBE) { "相册没有打开" }; until("看到的颜色是 ${seen()}") { seen() == 4 } }
+        saved?.let { context.contentResolver.delete(it, null, null) }
+    }
+
+    private fun video() {
+        page("视频")
+        step("播放，画面在动") {
+            act("tap \"播放\""); expect("playing", "true")
+            val a = frame(); until("画面没有变化") { frame().let { it >= 0 && it != a } }
+        }
+        step("暂停") { act("tap \"暂停\""); expect("playing", "false"); val a = state("position"); SystemClock.sleep(300); check(state("position") == a) { "还在播放" } }
+        step("读取播放状态") { val out = act("media status \"$PROBE\""); check("duration=12000" in out.data!!) { out.data!! } }
+        step("跳到第 8 秒，画面正确") { act("media seek 8 \"$PROBE\""); until("位置 ${state("position")}，画面第 ${frame()} 秒") { abs(number("position") - 8000) < 400 && frame() == 8 } }
+        step("媒体命令播放和暂停") { act("media play \"$PROBE\""); expect("playing", "true"); act("media pause \"$PROBE\""); expect("playing", "false") }
+        step("拖动进度条") {
+            val s = node("播放进度"); val w = s.right - s.left; val from = s.left + 60 + (w - 120) * number("position").toInt() / 12000
+            act("swipe $from ${s.centerY} ${s.left + w / 4} ${s.centerY} 500"); until("位置 ${state("position")}") { number("position") in 1500.0..4000.0 }
+        }
+        step("全屏") { act("tap \"全屏\""); expect("fullscreen", "true"); until("画面没有铺满") { val v = node("视频画面"); v.bottom - v.top > 1000 } }
+    }
+
+    private fun browser() = TestSite(context).use { site ->
+        step("打开网页") { act("web open \"${site.url}\""); check("小店" in read()) { read() } }
+        step("读出内容和控件") { read().let { check("牛肉饭 18 元" in it && "link \"去点餐\"" in it && "button \"领取优惠券\"" in it) { it } } }
+        step("点按钮") { act("web click \"领取优惠券\""); act("web wait \"已领取\"") }
+        step("等待动态内容") { act("web wait \"稍后出现的公告\"") }
+        step("网页滚动") { act("web scroll down"); act("web scroll up") }
+        step("点链接、后退、前进") {
+            act("web click \"去点餐\""); check("收货人" in read()) { "没有进入点餐页" }
+            act("web back"); check("小店" in read()) { "没有退回" }
+            act("web forward"); check("收货人" in read()) { "没有前进" }
+        }
+        step("填表、选择、勾选") {
+            act("web type \"收货人\" \"张三\""); act("web type \"备注\" \"不要香菜\""); act("web type \"规格\" \"大份\""); act("web click \"需要餐具\"")
+            read().let { check("张三" in it && "不要香菜" in it && "= 大份" in it && "= checked" in it) { it } }
+        }
+        step("提交前询问，同意后送达") {
+            check(Hands.run("web click \"提交订单\"", display).ask != null) { "没有询问" }
+            act("web click \"提交订单\"", confirmed = true); act("web wait \"下单成功\"")
+            val got = site.posted
+            check(got?.get("who") == "张三" && got["note"] == "不要香菜" && got["size"] == "l" && got["spoon"] == "yes") { "网站收到 $got" }
+        }
+        step("网页图片") { act("web open \"${site.url}/media.html\""); until("看到的颜色是 ${sample(0.5, 0.25)}") { "image \"第二张图片\"" in read() && "not loaded" !in read() && sample(0.5, 0.25) == 4 } }
+        step("网页视频播放、跳转、暂停") {
+            act("web play"); act("web seek 7"); act("web pause")
+            val at = Regex("paused (\\d+)/12s").find(read())?.groupValues?.get(1)?.toInt()
+            check(at in 7..9) { "停在第 $at 秒" }
+        }
+        step("用触控操作网页") { act("web open \"${site.url}\""); act("tap \"领取优惠券\""); act("web wait \"已领取\"") }
+    }
+
+    private fun apps() {
+        step("按名称打开应用") { act("open \"Freehands 靶子\""); check(front() == PROBE) { "前台是 ${front()}" } }
+        step("打开系统设置") { act("open \"com.android.settings\""); check(front() == "com.android.settings") { "前台是 ${front()}" } }
+        step("用系统浏览器打开链接") {
+            val link = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse("https://example.com/"))
+            if (link.resolveActivity(context.packageManager) == null) throw Skip("没有系统浏览器")
+            val before = front(); act("open \"https://example.com/\""); check(front() != before) { "还是 $before" }
+        }
+    }
+
+    private fun drawing() {
+        page("基本")
+        val b = node("立即支付")
+        val clean = Hands.capture(display, 4096)!!
+        fun changed() = Hands.capture(display, 4096)!!.let { now ->
+            var n = 0
+            for (y in 0 until now.height step 6) for (x in 0 until now.width step 6) if (now.getPixel(x, y) != clean.getPixel(x, y)) n++
+            n
+        }
+        step("画框、圆、箭头、标签") {
+            act("box ${b.left} ${b.top} ${b.right - b.left} ${b.bottom - b.top} \"点这里\"")
+            act("circle ${b.centerX} ${b.bottom + 300} 120"); act("arrow 200 ${b.bottom + 500} ${b.centerX} ${b.bottom + 40} \"然后\""); act("step 1 200 ${b.bottom + 700} \"第一步\"")
+            until("屏幕上没有画出来") { changed() > 300 }
+        }
+        step("回答卡片") { act("answer \"先选规格，再点提交。\""); until("没有卡片") { changed() > 3000 } }
+        step("标注不挡操作") { act("tap \"点我\""); expect("taps", "1") }
+        step("清除标注") { act("tap \"基本\""); act("clear"); until("还有残留") { changed() < 1500 } }
+    }
+
+    private fun speech() = step("朗读（写入文件，不出声）") {
+        val out = File(context.cacheDir, "say.wav").apply { delete() }
+        when (Speech.toFile(context, "您的外卖已经下单", out)) { null -> throw Skip("没有朗读引擎"); false -> error("没有生成声音"); true -> Unit }
+        out.delete()
+    }
+
+    private fun online() {
+        step("真实网页") { act("web open \"https://example.com\""); check("Example Domain" in read()) { read().take(200) } }
+        step("百度搜索") {
+            act("web open \"https://www.baidu.com\"")
+            val field = Regex("#(\\d+) field").find(read())?.groupValues?.get(1) ?: error("没有搜索框：${read().take(300)}")
+            act("web type #$field \"安卓\""); act("web submit", confirmed = true); act("web wait \"安卓\""); check(read().length > 500) { read().take(200) }
+        }
+    }
+
+    private fun live() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        var video: Map<String, Any> = emptyMap()
+        fun lately(from: Int) = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
+        /** Says or types something and waits until the model has finished with it. */
+        fun ask(text: String?, wav: String? = null, seconds: Int = 40): String {
+            val from = LiveSession.lines.value.size
+            if (text != null) LiveSession.send(text) else LiveSession.hear(voice(wav!!))
+            val end = SystemClock.uptimeMillis() + seconds * 1000
+            var worked = false
+            while (SystemClock.uptimeMillis() < end) {
+                val state = LiveSession.state.value
+                if (state == LiveState.WORKING) worked = true
+                if (worked && state == LiveState.LISTENING) return lately(from)
+                check(state != LiveState.OFF) { "会话断了：${lately(from)}" }
+                SystemClock.sleep(40)
+            }
+            error("$seconds 秒没有做完：${lately(from)}")
+        }
+        fun connected() = wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+
+        step("连接") { LiveService.start(context, speak = false); connected() }
+        if (LiveSession.state.value != LiveState.LISTENING) return
+        try {
+            page("基本")
+            step("打字指令：点按钮") { val said = ask("点一下“点我”按钮"); check(state("taps") == "1") { "taps=${state("taps")}：$said" } }
+            step("打字指令：输入文字") { val said = ask("在输入框里输入 你好小明"); check(state("text") == "你好小明") { "text=${state("text")}：$said" } }
+            page("控件")
+            step("语音指令：打开开关") {
+                if (!File(context.filesDir, "voice-switch.wav").exists()) throw Skip("没有语音文件")
+                val said = ask(null, "voice-switch.wav"); check(state("switch") == "true") { "switch=${state("switch")}：$said" }
+            }
+            step("连续多步：下拉选择") { val said = ask("把规格改成特大份，然后弹出对话框，再点知道了"); check(state("size") == "特大份" && state("dialog") == "closed") { "size=${state("size")} dialog=${state("dialog")}：$said" } }
+            page("图片")
+            // Only the picture says its colour; no control does.
+            step("看懂画面") { val said = ask("不要操作。这张图片里的大色块是什么颜色？黑边不算，只说颜色"); check("红" in said.substringAfter("Freehands：")) { said } }
+            step("操作后看到新画面") { val said = ask("向左滑到下一张图片，然后告诉我新图片里的大色块是什么颜色，黑边不算"); check(state("picture") == "2" && "绿" in said.substringAfterLast("Freehands：")) { "picture=${state("picture")}：$said" } }
+            step("连续换图，每次都看到新画面") {
+                var at = 1
+                val seen = (listOf(-1, 1, 1, -1, -1, 1)).map { way ->
+                    val a = album()
+                    act(if (way > 0) "swipe ${a.right - 100} ${a.centerY} ${a.left + 100} ${a.centerY} 200" else "swipe ${a.left + 100} ${a.centerY} ${a.right - 100} ${a.centerY} 200")
+                    at += way; expect("picture", "${at + 1}"); until("画面没有换") { seen() == at * 4 }
+                    "红绿蓝"[at] to ask("不要操作。现在图片背景是红、绿、蓝里的哪个？只答一个字").substringAfterLast("Freehands：")
+                }
+                check(seen.all { (real, said) -> real in said }) { seen.toString() }
+            }
+            page("基本")
+            step("付款先询问，不同意") {
+                val from = LiveSession.lines.value.size
+                LiveSession.send("点立即支付")
+                wait(30, { "没有询问：${lately(from)}" }) { Hands.nodes(display).orEmpty().any { it.label == "不同意" } }
+                check(Hands.run("tap \"不同意\"", display, true).ok) { "点不到“不同意”" }
+                wait(30, { "没有结束：${lately(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
+                check((state("pays") ?: "0") == "0") { "pays=${state("pays")}" }
+            }
+            step("付款同意后执行") {
+                val from = LiveSession.lines.value.size
+                LiveSession.send("再点一次立即支付，这次我会同意")
+                wait(30, { "没有询问：${lately(from)}" }) { Hands.nodes(display).orEmpty().any { it.label == "同意" } }
+                check(Hands.run("tap \"同意\"", display, true).ok) { "点不到“同意”" }
+                expect("pays", "1")
+                wait(30, { "没有结束：${lately(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
+            }
+            step("中途改口") {
+                val from = LiveSession.lines.value.size
+                LiveSession.send("把页面慢慢往下滚动十次，每次单独执行")
+                wait(20, { "没有开始滚动：${lately(from)}" }) { lately(from).contains("✓ scroll") }
+                val said = ask("别滚了，按返回桌面")
+                check(front() != PROBE) { "还在 $PROBE：$said" }
+            }
+            step("断线后自动重连") {
+                LiveSession.drop()
+                wait(3, { "没有断开" }) { LiveSession.state.value == LiveState.CONNECTING }
+                connected(); page("基本"); val said = ask("点一下“点我”按钮"); check(state("taps") == "1") { "taps=${state("taps")}：$said" }
+            }
+            video = LiveSession.stats("outbound-rtp", "video").filterKeys { it in setOf("encoderImplementation", "frameWidth", "frameHeight", "framesEncoded", "bytesSent", "totalEncodeTime") }
+            step("停止") {
+                LiveSession.send("把页面往下滚动十次，每次单独执行")
+                wait(20, { "没有开始" }) { number("scrollY") > 0 }
+                val t = SystemClock.uptimeMillis(); Hands.stop("测试"); wait(3, { "没有断开" }) { LiveSession.state.value == LiveState.OFF }
+                val took = SystemClock.uptimeMillis() - t
+                SystemClock.sleep(600); val at = number("scrollY"); SystemClock.sleep(2500)
+                check(number("scrollY") == at) { "停止后还在滚动" }; check(took < 1500) { "$took 毫秒才断开" }
+            }
+            step("语音回答（不出声）") {
+                LiveService.start(context, speak = true); connected(); LiveSession.quiet()
+                val said = ask("不要操作，用一句话介绍你自己")
+                wait(8, { "没有收到声音：$said" }) { (LiveSession.stats("inbound-rtp", "audio")["totalAudioEnergy"] as? Double ?: 0.0) > 0.001 }
+            }
+        } finally {
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} video=$video")
+            android.util.Log.i("FreehandsTest", "LIVE " + LiveSession.lines.value.joinToString("\nLIVE "))
+            LiveSession.stop("测试结束")
+        }
+    }
+
+    /** A 16-bit mono WAV as 10 ms blocks, with the quiet after it that ends a sentence. */
+    private fun voice(name: String): List<ShortArray> {
+        val bytes = File(context.filesDir, name).readBytes()
+        val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val rate = buffer.getInt(24)
+        val data = String(bytes, Charsets.ISO_8859_1).indexOf("data") + 8
+        val samples = ShortArray((bytes.size - data) / 2) { buffer.getShort(data + it * 2) }
+        return samples.asList().chunked(rate / 100).map { it.toShortArray() } + List(120) { ShortArray(rate / 100) }
+    }
+
+    private fun wait(seconds: Int, problem: () -> String, test: () -> Boolean) {
+        val end = SystemClock.uptimeMillis() + seconds * 1000
+        while (SystemClock.uptimeMillis() < end) { if (runCatching(test).getOrDefault(false)) return; SystemClock.sleep(40) }
+        error(problem())
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun unlocked() {
+        if (context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) throw Skip("手机锁着时系统不让读剪贴板，解锁后再测")
+    }
+
+    private fun step(name: String, body: () -> Unit) {
+        val start = SystemClock.uptimeMillis()
+        val (result, detail) = try { body(); "通过" to "" } catch (e: Skip) { "跳过" to e.message!! } catch (e: Throwable) { "失败" to (e.message ?: e.toString()) }
+        record(name, result, detail, SystemClock.uptimeMillis() - start)
+    }
+
+    private fun record(name: String, result: String, detail: String, ms: Long) {
+        steps.put(JSONObject().put("suite", suite).put("name", name).put("result", result).put("detail", detail.take(600)).put("ms", ms))
+        write(false, 0)
+    }
+
+    private fun write(done: Boolean, ms: Long) {
+        val next = File(context.filesDir, "atoms.tmp")
+        next.writeText(JSONObject().put("done", done).put("ms", ms).put("steps", steps).toString())
+        next.renameTo(file)
+    }
+
+    private fun act(line: String, confirmed: Boolean = false): Outcome =
+        Hands.run(line, display, confirmed).also { check(it.ok) { "$line → ${it.detail}${it.ask?.let { why -> "（$why）" }.orEmpty()}" } }
+
+    private fun read(): String = act("web read").data!!
+
+    private fun page(name: String) {
+        ShellLink.service.value?.forceStop(PROBE)
+        act("open \"$PROBE\"")
+        if (name != "基本") { act("tap \"$name\""); expect("page", name) }
+    }
+
+    private fun ask(): Bundle = context.contentResolver.call(Uri.parse("content://$PROBE"), "state", null, null) ?: Bundle()
+    private fun state(name: String) = runCatching { ask().getString(name) }.getOrNull()
+    private fun number(name: String) = state(name)?.toDoubleOrNull() ?: 0.0
+    private fun expect(name: String, value: String) = until({ "$name=${state(name)}，应为 $value" }) { state(name) == value }
+
+    private fun until(problem: String, test: () -> Boolean) = until({ problem }, test)
+    private fun until(problem: () -> String, test: () -> Boolean) {
+        val end = SystemClock.uptimeMillis() + 4000
+        while (SystemClock.uptimeMillis() < end) {
+            if (runCatching(test).getOrDefault(false)) return
+            SystemClock.sleep(40)
+        }
+        error(problem())
+    }
+
+    private fun node(label: String): Node {
+        var found: Nodes.Match = Nodes.Match.None
+        // A dialog that is just closing hides the page for a moment.
+        until({ "没有唯一的“$label”：$found" }) { Nodes.find(Hands.nodes(display).orEmpty(), label).also { found = it } is Nodes.Match.One }
+        return (found as Nodes.Match.One).node
+    }
+
+    private fun focused() = until("输入框没有获得焦点") { HandsService.service.value?.focusedNode(display) != null }
+    private fun album(): Node { until("没有看到图片") { picture() != null }; return picture()!! }
+    private fun picture() = Hands.nodes(display).orEmpty().firstOrNull { it.label.startsWith("图片 ") && "/" in it.label }
+    private fun front() = HandsService.service.value?.front(display)
+
+    /** Which of the twelve test colours is in the middle of the album or the video; -1 for none. */
+    private fun seen() = sample(0.5, 0.55)
+    private fun frame(): Int = node("视频画面").let { second(Hands.capture(display, 4096)!!, it.centerX, it.centerY) }
+    private fun sample(x: Double, y: Double) = Hands.capture(display, 4096)!!.let { second(it, (it.width * x).toInt(), (it.height * y).toInt()) }
+
+    private fun second(shot: Bitmap, x: Int, y: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(shot.getPixel(x, y), hsv)
+        return if (hsv[1] < 0.5 || hsv[2] < 0.5) -1 else Math.round(hsv[0] / 30) % 12
+    }
+
+    private fun shot() {
+        val picture = Hands.capture(display) ?: return
+        File(context.filesDir, "shots").apply { mkdirs() }.resolve("$suite.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 90, it) }
+    }
+
+    companion object {
+        private const val PROBE = "dev.freehands.probe"
+
+        fun start(context: Context, wanted: List<String>, onMain: Boolean) {
+            val display = if (onMain) Display.DEFAULT_DISPLAY else Hands.openBackgroundDisplay()
+            if (display == null) {
+                File(context.filesDir, "atoms.json").writeText("""{"done":true,"ms":0,"steps":[{"suite":"准备","name":"后台屏幕","result":"失败","detail":"建不出后台屏幕，增强权限没有开启","ms":0}]}""")
+                return
+            }
+            try { Atoms(context, display).run(wanted) } finally { if (onMain) Hands.run("press home") else Hands.closeBackgroundDisplay(display) }
+        }
+    }
+}
