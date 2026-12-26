@@ -10,6 +10,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Functions other apps may call, from Android 16 on: what an app with AppFunctions looks like. -->
+        <service android:name=".Shop" android:exported="true" android:permission="android.permission.BIND_APP_FUNCTION_SERVICE">
+            <property android:name="android.app.appfunctions" android:value="app_functions.xml" />
+            <property android:name="android.app.appfunctions.schema" android:value="app_functions_schema.xsd" />
+            <property android:name="android.app.appfunctions.v2" android:value="app_functions_v2.xml" />
+            <intent-filter>
+                <action android:name="android.app.appfunctions.AppFunctionService" />
+            </intent-filter>
+        </service>
         <!-- What really arrived in this app, for the self check to compare with. Holds test data only. -->
         <provider android:name=".StateProvider" android:authorities="dev.freehands.probe" android:exported="true" />
     </application>

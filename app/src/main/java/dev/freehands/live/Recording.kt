@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package dev.freehands.live
 
 import android.app.Activity
@@ -22,7 +24,14 @@ import android.view.Surface
  * connection to the model is renewed and only its surface changes. The system
  * ends the recording by itself when the phone locks, and the user can end it
  * from the status bar.
+ *
+ * Retired, kept in case video is wanted again, with [ScreenFeed] and
+ * [org.webrtc.ScreenEncoders]. `scripts/test.py --basic 录屏` still tests it.
+ * To bring it back, look for RETIRED-VIDEO: the video track in Peer, the
+ * dialog in LiveCard, its answer in LiveService, the checks in LiveSession,
+ * and the permission and service type in the manifest.
  */
+@Deprecated("Not used now: the model gets the list of controls and single screenshots, no video. See RETIRED-VIDEO in the code.")
 object Recording {
     private var screen: VirtualDisplay? = null
     @Volatile private var projection: MediaProjection? = null

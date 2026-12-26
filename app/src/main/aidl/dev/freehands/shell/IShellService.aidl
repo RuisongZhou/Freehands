@@ -2,6 +2,7 @@ package dev.freehands.shell;
 
 import android.graphics.Bitmap;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 import android.view.SurfaceControl;
 
@@ -54,6 +55,11 @@ interface IShellService {
 
     /** One item of ShellGrant. Empty on success, else why not. */
     String grant(String name) = 50;
+
+    /** What the apps offer to be called directly, as the system lists it; not JSON where it cannot. Too long for one reply, so to be read. */
+    ParcelFileDescriptor functions() = 70;
+    /** One of those. `ok`, and what it returned or why not in `text`. */
+    Bundle call(int ticket, String packageName, String functionId, String parameters) = 71;
 
     /** Ends the gesture in flight and voids every ticket. */
     void cancel() = 60;

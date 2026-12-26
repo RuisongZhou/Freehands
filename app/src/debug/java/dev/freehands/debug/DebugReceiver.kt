@@ -119,7 +119,9 @@ class DebugReceiver : BroadcastReceiver() {
                 Log.i(TAG, "ASK done")
             }
             "dev.freehands.debug.LINE" -> thread {
-                Log.i(TAG, "LINE ${Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0))} tier=${Hands.tier}")
+                val t = android.os.SystemClock.uptimeMillis()
+                val outcome = Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0))
+                Log.i(TAG, "LINE ${android.os.SystemClock.uptimeMillis() - t} ms $outcome tier=${Hands.tier}")
             }
         }
     }

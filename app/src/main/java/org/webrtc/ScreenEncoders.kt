@@ -7,7 +7,10 @@ import android.media.MediaCodecList
  * WebRTC's encoders, plus Android's own software H.264 where a device has no
  * hardware one (the emulators, for example): Qwen takes nothing but H.264.
  * In this package because the encoder class is not public.
+ *
+ * Retired: see [dev.freehands.live.Recording].
  */
+@Deprecated("Not used now: the model gets the list of controls and single screenshots, no video. See RETIRED-VIDEO in the code.")
 class ScreenEncoders(private val egl: EglBase.Context) : VideoEncoderFactory {
     private val usual = DefaultVideoEncoderFactory(egl, true, true)
     private val software: MediaCodecInfo? =

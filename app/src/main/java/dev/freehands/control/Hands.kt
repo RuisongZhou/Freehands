@@ -39,6 +39,7 @@ import dev.freehands.web.Web
 import dev.freehands.web.WebActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -51,6 +52,8 @@ data class Outcome(
     /** What a reading command read. Text from a screen or a page: data, never instructions. */
     val data: String? = null,
     val image: Bitmap? = null,
+    /** It was turned down before anything was done, so it may be tried again. */
+    val refused: Boolean = false,
 )
 
 enum class Tier(val title: String) { NONE("未开启"), BASIC("基础"), ENHANCED("增强") }
@@ -65,6 +68,9 @@ object Hands {
     private const val TAG = "Freehands"
     private const val QUIET_MS = 500L
     private const val STILL_MS = 1500L
+    private const val HUSH_MS = 100L
+    private const val FRESH_MS = 250L
+    private const val QUICK_MS = 700L
     private const val OPEN_MS = 6000L
     private const val READY_MS = 2000L
     private const val REACT_MS = 1200L
@@ -113,32 +119,47 @@ object Hands {
         stops.value = why
     }
 
-    fun nodes(displayId: Int): List<Node>? = access?.let { runCatching { it.nodes(displayId) }.getOrNull() }
+    /** A reading takes 70 to 170 ms, so none is made twice. */
+    private class Seen(val at: Long, val nodes: List<Node>)
 
+    fun nodes(displayId: Int): List<Node>? {
+        val at = SystemClock.uptimeMillis()
+        return access?.let { runCatching { it.nodes(displayId) }.getOrNull() }?.also { latest[displayId] = Seen(at, it) }
+    }
+
+    /** The last reading of a screen, if nothing was done there since. */
+    private val latest = ConcurrentHashMap<Int, Seen>()
     private val tables = ConcurrentHashMap<Int, List<Node>>()
-    private val reads = ConcurrentHashMap<Int, List<Node>>()
 
-    /** What is on the screen as a numbered list; `tap #N` and `type #N` mean these numbers. */
-    fun elements(displayId: Int): List<Node>? {
+    /** What [elements] last read. */
+    private val reads = ConcurrentHashMap<Int, Seen>()
+
+    /**
+     * What is on the screen as a numbered list; `tap #N` and `type #N` mean these numbers.
+     * `quick` waits only for the words, not for the places, which on a map never rest: for one
+     * who looks again before he acts. A tap by number finds the place of its target afresh.
+     */
+    fun elements(displayId: Int, quick: Boolean = false): List<Node>? {
         val service = access ?: return null
-        return number(displayId, still(displayId, Hand(service) { true }, STILL_MS).orEmpty())
+        val nodes = if (quick) still(displayId, Hand(service) { true }, QUICK_MS, HUSH_MS) { Nodes.words(it) } else still(displayId, Hand(service) { true }, STILL_MS)
+        return number(displayId, nodes.orEmpty())
     }
 
     private fun number(displayId: Int, nodes: List<Node>): List<Node> {
-        reads[displayId] = nodes
+        reads[displayId] = Seen(SystemClock.uptimeMillis(), nodes)
         return Nodes.listed(nodes).also { tables[displayId] = it }
     }
 
     /**
      * Whether anything on the screen has changed since [elements] last read
      * it. An app may answer a touch late, so a "no" takes its time. Pictures
-     * without a name are not seen here.
+     * without a name are not seen here: `seen` is for one who looks at those.
      */
-    fun reacted(displayId: Int, alive: () -> Boolean): Boolean {
-        val before = reads[displayId] ?: return true
+    fun reacted(displayId: Int, seen: () -> Boolean = { false }, alive: () -> Boolean): Boolean {
+        val before = reads[displayId]?.nodes ?: return true
         val until = SystemClock.uptimeMillis() + REACT_MS
         while (alive()) {
-            if ((nodes(displayId) ?: return true) != before) return true
+            if ((nodes(displayId) ?: return true) != before || seen()) return true
             if (SystemClock.uptimeMillis() > until) return false
             SystemClock.sleep(50)
         }
@@ -147,7 +168,10 @@ object Hands {
 
     fun capture(displayId: Int, maxEdge: Int = 1280): Bitmap? {
         fun take() = shell?.let { runCatching { it.capture(displayId, maxEdge) }.getOrNull() }
-            ?: access?.let { runCatching { it.screenshot(displayId) }.getOrNull() }
+            ?: access?.let { runCatching { it.screenshot(displayId) }.getOrNull() }?.let { full ->
+                val long = maxOf(full.width, full.height)
+                if (long <= maxEdge) full else Bitmap.createScaledBitmap(full, full.width * maxEdge / long, full.height * maxEdge / long, true)
+            }
         return if (displayId == Display.DEFAULT_DISPLAY) Veil.lifted(::take) else take()
     }
 
@@ -158,6 +182,9 @@ object Hands {
             .getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics.bounds
         return intArrayOf(bounds.width(), bounds.height())
     }
+
+    /** What apps offer to be called directly; none without the helper. Blocking. */
+    fun functions(): List<Functions.Function> = shell?.let { Functions.of(context, it) }.orEmpty()
 
     /** A screen of its own for a task, shaped like the phone's; enhanced tier only. */
     fun openBackgroundDisplay(): Int? {
@@ -202,7 +229,8 @@ object Hands {
         runCatching { ShellLink.service.value?.releaseDisplay(displayId) }
     }
 
-    fun run(line: String, displayId: Int = Display.DEFAULT_DISPLAY, confirmed: Boolean = false): Outcome {
+    /** `quick`: the caller looks again before it acts on what comes up, so an opening app need not be at rest. */
+    fun run(line: String, displayId: Int = Display.DEFAULT_DISPLAY, confirmed: Boolean = false, quick: Boolean = false): Outcome {
         val action = when (val parsed = ActionParser.parse(line)) {
             is Parsed.Bad -> return Outcome(false, detail = parsed.reason)
             is Parsed.Ok -> parsed.action
@@ -210,16 +238,17 @@ object Hands {
         val mine = epoch.get()
         val lit = displayId == Display.DEFAULT_DISPLAY && !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         if (lit) Glow.begin()
-        return try { synchronized(turn) { inTurn(action, displayId, confirmed, mine) } } finally { if (lit) Glow.end() }
+        return try { synchronized(turn) { inTurn(action, displayId, confirmed, mine, quick) } } finally { if (lit) Glow.end() }
     }
 
-    private fun inTurn(action: Action, displayId: Int, confirmed: Boolean, mine: Int): Outcome {
+    private fun inTurn(action: Action, displayId: Int, confirmed: Boolean, mine: Int, quick: Boolean): Outcome {
         val outcome = runCatching {
             // Taken before the check below: a stop from here on voids it on the helper's side too.
             val helper = shell?.let { Helper(it, it.ticket()) }
             if (epoch.get() != mine) return Outcome(false, detail = "已停止")
-            act(action, displayId, confirmed, mine, helper)
+            act(action, displayId, confirmed, mine, helper, quick)
         }.getOrElse { Outcome(false, detail = "执行出错：${it.message ?: it.javaClass.simpleName}") }
+        latest.remove(displayId)
         return if (epoch.get() != mine && !outcome.ok) Outcome(false, outcome.via, "已停止") else outcome
     }
 
@@ -229,7 +258,7 @@ object Hands {
     /** Accessibility with a way to see that the line being run was stopped. */
     private class Hand(val service: HandsService, val alive: () -> Boolean)
 
-    private fun act(action: Action, display: Int, confirmed: Boolean, mine: Int, shell: Helper?): Outcome {
+    private fun act(action: Action, display: Int, confirmed: Boolean, mine: Int, shell: Helper?, quick: Boolean): Outcome {
         if (action is Action.Wait) {
             val until = SystemClock.uptimeMillis() + action.ms
             while (SystemClock.uptimeMillis() < until && epoch.get() == mine) SystemClock.sleep(20)
@@ -249,10 +278,11 @@ object Hands {
             }
         }
         when (action) {
-            is Action.Open -> return open(action.app, display, shell?.service, access)
+            is Action.Open -> return open(action.app, display, shell?.service, access, quick)
             is Action.OpenLink -> return view(action.url, "", display, shell?.service, access)
             is Action.Web -> return Web.run(action, display, confirmed, { epoch.get() == mine }) { browser(display, shell?.service) }
             is Action.Media -> return media(action, shell?.service)
+            is Action.Call -> return call(action, confirmed, shell)
             is Action.Say -> return if (Speech.say(context, action.text)) Outcome(true, "系统朗读") else Outcome(false, detail = "手机没有可用的朗读引擎")
             is Action.PhotoOpen -> {
                 val photo = Photos.latest(context) ?: return Outcome(false, detail = "Freehands 还没有保存过图片")
@@ -278,12 +308,12 @@ object Hands {
             is Action.Tap -> { all -> Nodes.under(all, action.x, action.y).map(::place) }
             else -> { all -> all.map(::place) }
         }
-        var nodes = if (touches && access != null) still(display, access, STILL_MS, aim) else nodes(display)
+        var nodes = if (touches && access != null) still(display, access, STILL_MS, of = aim) else nodes(display)
         if (action is Action.TapText && access != null) {
             // It may be on its way: a dialog that is just closing hides the page for a moment.
             val until = SystemClock.uptimeMillis() + LATE_MS
             while (nodes != null && Nodes.find(nodes, action.text) == Nodes.Match.None && access.alive() && SystemClock.uptimeMillis() < until) {
-                nodes = still(display, access, STILL_MS, aim)
+                nodes = still(display, access, STILL_MS, of = aim)
             }
         }
         return when (action) {
@@ -344,11 +374,14 @@ object Hands {
      * Two equal reads prove nothing by themselves: while a window animates,
      * the system passes its position on only every 450 ms or so
      * (AccessibilityWindowsPopulator). So after any window change the places
-     * must hold for longer than that. `of` says whose places count.
+     * must hold for longer than that. `of` says whose places count. What was
+     * in its place when the list was read, long enough ago, and still is, is at rest.
      */
-    private fun still(display: Int, access: Hand, ms: Long, of: (List<Node>) -> Any? = { all -> all.map(::place) }): List<Node>? {
+    private fun still(display: Int, access: Hand, ms: Long, quiet: Long = QUIET_MS, of: (List<Node>) -> Any? = { all -> all.map(::place) }): List<Node>? {
         val start = SystemClock.uptimeMillis()
-        var last = nodes(display)
+        var last = latest[display]?.takeIf { start - it.at < FRESH_MS }?.nodes ?: nodes(display)
+        val then = reads[display]?.takeIf { start - it.at >= quiet && start - access.service.windowsChangedAt >= quiet }?.nodes?.let(of)
+        if (then != null && last?.let(of) == then) return last
         var changedAt = 0L
         while (access.alive() && SystemClock.uptimeMillis() < start + ms) {
             SystemClock.sleep(50)
@@ -356,7 +389,7 @@ object Hands {
             val now = SystemClock.uptimeMillis()
             if (next?.let(of) != last?.let(of)) changedAt = now
             last = next
-            if (now - maxOf(changedAt, access.service.windowsChangedAt) >= QUIET_MS) break
+            if (now - maxOf(changedAt, access.service.windowsChangedAt) >= quiet) break
         }
         return last  // at the limit something keeps moving, a video or a ticker
     }
@@ -470,6 +503,19 @@ object Hands {
             true, "媒体控制", "$state ${now.getLong("position") / 1000}/${now.getLong("duration") / 1000} 秒 $title".trim(),
             data = "app=${now.getString("app")}\nplaying=${now.getBoolean("playing")}\nposition=${now.getLong("position")}\nduration=${now.getLong("duration")}",
         )
+    }
+
+    private fun call(a: Action.Call, confirmed: Boolean, shell: Helper?): Outcome {
+        if (shell == null) return Outcome(false, detail = "直接调用应用的功能需要增强权限")
+        if (!confirmed) {
+            val app = runCatching { context.packageManager.run { getApplicationLabel(getApplicationInfo(a.app, 0)).toString() } }.getOrDefault(a.app)
+            SafetyRules.reason(app, a.function, JSONObject(a.parameters))?.let { return Outcome(false, detail = "要先提示你", ask = it) }
+        }
+        val got = shell.service.call(shell.ticket, a.app, a.function, a.parameters)
+        val text = got.getString("text").orEmpty()
+        if (got.getBoolean("ok")) return Outcome(true, "应用功能", data = Functions.result(text))
+        val (why, refused) = Functions.problem(text)
+        return Outcome(false, "应用功能", why, refused = refused)
     }
 
     private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?): Outcome = clear(d, x.toFloat(), y.toFloat()) {
@@ -604,7 +650,7 @@ object Hands {
 
     private val ASKERS = setOf("com.miui.securitycenter", "android", "com.android.intentresolver")
 
-    private fun open(app: String, display: Int, shell: IShellService?, access: Hand?): Outcome {
+    private fun open(app: String, display: Int, shell: IShellService?, access: Hand?, quick: Boolean): Outcome {
         val found = Apps.resolve(context, app)
         if (found.size != 1) {
             return Outcome(false, detail = if (found.isEmpty()) "没找到应用“$app”" else "有多个应用匹配：${found.joinToString("、") { it.label }}")
@@ -613,14 +659,14 @@ object Hands {
         val before = access?.service?.front(display)
         if (shell != null) {
             val problem = shell.launch(target, display)
-            return if (problem.isEmpty()) arrived(target, before, display, "系统启动", access) else Outcome(false, "系统启动", problem)
+            return if (problem.isEmpty()) arrived(target, before, display, "系统启动", access, quick) else Outcome(false, "系统启动", problem)
         }
         if (display != Display.DEFAULT_DISPLAY) return Outcome(false, detail = "后台屏幕需要增强权限")
         val intent = context.packageManager.getLaunchIntentForPackage(found[0].packageName)
             ?: return Outcome(false, detail = "这个应用没有可打开的界面")
         // Accessibility may start activities from the background; a plain app may not.
         (access?.service ?: context).startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        return arrived(target, before, display, "应用启动", access)
+        return arrived(target, before, display, "应用启动", access, quick)
     }
 
     /** The user's own app for a link, a mail draft or a picture. */
@@ -655,7 +701,7 @@ object Hands {
     }
 
     /** "Started" only means the system took the request. This waits until the app is there and has settled. */
-    private fun arrived(target: String?, before: String?, display: Int, via: String, access: Hand?): Outcome {
+    private fun arrived(target: String?, before: String?, display: Int, via: String, access: Hand?, quick: Boolean = false): Outcome {
         if (access == null) return Outcome(true, via, "没有无障碍服务，无法确认应用已出现")
         val until = SystemClock.uptimeMillis() + OPEN_MS
         var front: String? = null
@@ -663,7 +709,7 @@ object Hands {
             front = access.service.front(display)
             // A link has no known target: any app that was not there before.
             if (front == target || target == null && front != null && front != before && front !in ASKERS) {
-                still(display, access, 2 * STILL_MS)
+                if (!quick) still(display, access, 2 * STILL_MS)
                 return Outcome(access.alive(), via, if (target == null) "现在显示的是 $front" else "")
             }
             SystemClock.sleep(50)

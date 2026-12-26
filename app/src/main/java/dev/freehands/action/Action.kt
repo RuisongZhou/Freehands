@@ -1,5 +1,8 @@
 package dev.freehands.action
 
+import org.json.JSONException
+import org.json.JSONObject
+
 /** One step on a screen. Coordinates are pixels of the target display. */
 sealed interface Action {
     data class Tap(val x: Int, val y: Int) : Action
@@ -26,6 +29,8 @@ sealed interface Action {
     data object PhotoSave : Action
     data object PhotoOpen : Action
     data class Media(val command: MediaCommand, val seconds: Int = 0, val app: String? = null) : Action
+    /** A function an app offers to be called directly. `parameters` is a JSON object. */
+    data class Call(val app: String, val function: String, val parameters: String) : Action
     data class Say(val text: String) : Action
     data class Draw(val shape: Shape) : Action
     data object ClearDrawings : Action
@@ -83,7 +88,8 @@ object ActionParser {
 
     fun parse(line: String): Parsed = try {
         val clean = line.trim()
-        Parsed.Ok(read(clean.substringBefore(' ').lowercase(), Args(tokens(clean.substringAfter(' ', "")))))
+        if (clean.startsWith("call ", ignoreCase = true)) Parsed.Ok(call(clean))
+        else Parsed.Ok(read(clean.substringBefore(' ').lowercase(), Args(tokens(clean.substringAfter(' ', "")))))
     } catch (e: BadLine) {
         Parsed.Bad(e.message!!)
     }
@@ -128,6 +134,15 @@ object ActionParser {
         "web" -> web(a)
         else -> throw BadLine("不认识的命令：$verb")
     }.also { a.end() }
+
+    private val CALL = Regex("call\\s+\"([^\"/\\s]+)/([^\"\\s]+)\"\\s*(\\{.*\\})?", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+
+    /** What follows is JSON, not our own words and strings. */
+    private fun call(line: String): Action {
+        val (app, function, parameters) = CALL.matchEntire(line)?.destructured ?: throw BadLine("写法是 call \"包名/功能\" {\"参数\":值}")
+        try { JSONObject(parameters.ifEmpty { "{}" }) } catch (e: JSONException) { throw BadLine("参数不是正确的 JSON：${e.message?.take(80)}") }
+        return Action.Call(app, function, parameters.ifEmpty { "{}" })
+    }
 
     private fun web(a: Args): Action {
         val command = a.word<WebCommand>("web 后面不认识")

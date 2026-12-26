@@ -41,16 +41,16 @@ class Atoms(private val context: Context, private val display: Int) {
 
     private val suites: Map<String, () -> Unit> = linkedMapOf(
         "触控" to ::touch, "文字" to ::text, "提示" to ::announced, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
-        "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online,
-        "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen, "实时结果" to ::answered, "实时做完" to ::through,
+        "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online, "功能" to ::functions,
+        "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen, "实时结果" to ::answered, "实时做完" to ::through, "实时自绘" to ::drawn, "实时功能" to ::called,
     )
 
     fun run(wanted: List<String>) {
         file.delete()
         val start = SystemClock.uptimeMillis()
         for ((name, body) in suites) {
-            // Live costs money and sends the screen out: only when asked for by name.
-            if (if (wanted.isEmpty()) name.startsWith("实时") else name !in wanted) continue
+            // Live costs money and sends the screen out: only when asked for by name. So is the recording, which the app does not use any more.
+            if (if (wanted.isEmpty()) name.startsWith("实时") || name == "录屏" else name !in wanted) continue
             suite = name
             runCatching(body).onFailure { record("（中断）", "失败", it.toString(), 0) }
             shot()
@@ -298,6 +298,44 @@ class Atoms(private val context: Context, private val display: Int) {
         }
     }
 
+    /** What an app offers to be called directly: here the target app's own, as any app may have them. */
+    private fun functions() {
+        fun offered() = Hands.functions().filter { it.packageName == PROBE }
+        fun call(name: String, parameters: String, confirmed: Boolean = false) = Hands.run("call \"$PROBE/$PROBE.Shop#$name\" $parameters", display, confirmed)
+        if (display != Display.DEFAULT_DISPLAY) return step("功能") { throw Skip("不需要屏幕") }
+        if (ShellLink.service.value == null) return step("没有增强权限就没有功能") { check(Hands.functions().isEmpty()) { "列出了功能" }; check(!call("queryStock", "{}").ok) { "调用成功了" } }
+        if (Hands.functions().isEmpty()) return step("系统没有提供") { throw Skip("这个系统不能列出应用的功能") }
+        page("基本"); act("press home"); until("没有回到桌面") { front() != PROBE }
+        step("列得出应用提供的功能") { val all = offered(); check(all.size == 4 && all.first { it.id.endsWith("addToCart") }.parameters.any { "整数" in it }) { "$all" } }
+        step("不打开应用就能查到") { val o = call("queryStock", "{\"item\":\"牛肉饭\"}"); check(o.ok && "7 份" in o.data.orEmpty() && state("queries") == "1") { "$o" }; check(front() != PROBE) { "应用被打开了" } }
+        step("带数字的参数") { val o = call("addToCart", "{\"item\":\"牛肉饭\",\"count\":3}"); check(o.ok) { "$o" }; expect("cart", "牛肉饭×3") }
+        step("参数不对会说明") { val o = call("queryStock", "{}"); check(!o.ok && o.refused && "item" in o.detail) { "$o" }; expect("queries", "1") }
+        step("应用报错会说明") { val o = call("startTrip", "{}"); check(!o.ok && !o.refused && "没有准备好" in o.detail) { "$o" } }
+        step("发送先提示") {
+            check(call("sendMessage", "{\"to\":\"小王\",\"text\":\"你好\"}").ask?.startsWith("发送：") == true && state("messages") == null) { "没有提示就发了" }
+            check(call("sendMessage", "{\"to\":\"小王\",\"text\":\"你好\"}", true).ok) { "没有发出去" }; expect("message", "小王：你好")
+        }
+    }
+
+    /** Functions first, the screen where there is none or it fails. */
+    private fun called() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        if (Hands.functions().none { it.packageName == PROBE }) return step("实时功能") { throw Skip("这里不能调用应用的功能") }
+        startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+        try {
+            page("基本"); act("press home"); until("没有回到桌面") { front() != PROBE }
+            step("查一件事，不打开应用") { val said = request("靶子店里牛肉饭还有几份？"); check("7" in said.substringAfterLast("Freehands：") && state("queries") == "1" && "tap" !in said && "open" !in said) { said } }
+            step("发消息：先提示，只发一次") { val said = request("给靶子店的店员小王发消息，说我晚点到"); check(state("messages") == "1" && state("message").orEmpty().startsWith("小王：") && "秒后继续" in said) { "${state("message")}×${state("messages")}：$said" } }
+            page("行程")
+            step("功能失败，改用屏幕做完") { val said = request("用靶子应用开始导航"); check(state("trip") == "on" && (state("refusals") ?: "0").toInt() in 1..2) { "trip=${state("trip")} refusals=${state("refusals")}：$said" } }
+            page("基本")
+            step("要的是屏幕，就操作屏幕") { val said = request("点一下“点我”"); check(state("taps") == "1" && "call" !in said) { said } }
+        } finally {
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+            LiveSession.stop("测试结束")
+        }
+    }
+
     /** The bar over other apps, without a model: only the state it shows is made up. */
     private fun caption() {
         if (display != android.view.Display.DEFAULT_DISPLAY) return step("显示") { throw Skip("悬浮条只在主屏幕上") }
@@ -401,22 +439,40 @@ class Atoms(private val context: Context, private val display: Int) {
     private fun through() {
         if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
         startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
-        fun ask(text: String): String {
-            val from = LiveSession.lines.value.size
-            LiveSession.send(text)
-            wait(5, { "没有开始" }) { LiveSession.state.value == LiveState.WORKING }
-            wait(50, { "没有结束：${LiveSession.lines.value.drop(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
-            return LiveSession.lines.value.drop(from).joinToString(" ｜ ")
-        }
         try {
             page("行程")
-            step("条款页点同意，一直做到导航开始") { val said = ask("开始导航"); check(state("trip") == "on") { said } }
+            step("条款页点同意，一直做到导航开始") { val said = request("开始导航"); check(state("trip") == "on") { said } }
             if (state("trip") != "on") { act("tap \"同意\""); expect("trip", "on") }
-            step("退出时再问一次，也点完") { val said = ask("关闭导航"); check(state("trip") == "off") { said } }
+            step("退出时再问一次，也点完") { val said = request("关闭导航"); check(state("trip") == "off") { said } }
             if (state("trip") == "on") { runCatching { act("tap \"退出按钮\"") }; act("tap \"退出导航\""); expect("trip", "off") }
             act("tap \"开始导航\""); expect("trip", "on")  // behind the model's back
-            step("用户说没有退出，就再去做") { val said = ask("你并没有关闭导航"); check(state("trip") == "off") { said } }
-            step("只是提问时不乱动") { val said = ask("现在屏幕上写着驾车要多少分钟？"); check("25" in said && state("trip") == "off" && "✓" !in said) { said } }
+            step("用户说没有退出，就再去做") { val said = request("你并没有关闭导航"); check(state("trip") == "off") { said } }
+            step("只是提问时不乱动") { val said = request("现在屏幕上写着驾车要多少分钟？"); check("25" in said && state("trip") == "off" && "✓" !in said) { said } }
+        } finally {
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+            LiveSession.stop("测试结束")
+        }
+    }
+
+    /** Says or types one thing and gives back what was told until the work was over. */
+    private fun request(text: String): String {
+        val from = LiveSession.lines.value.size
+        LiveSession.send(text)
+        wait(5, { "没有开始" }) { LiveSession.state.value == LiveState.WORKING }
+        wait(50, { "没有结束：${LiveSession.lines.value.drop(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
+        return LiveSession.lines.value.drop(from).joinToString(" ｜ ")
+    }
+
+    /** An app that tells accessibility nothing: seen in pictures, worked by places in them, and what comes of it seen there too. */
+    private fun drawn() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+        try {
+            page("自绘")
+            step("一部分没有报告：看图打开开关") { val said = request("打开夜间模式"); check(state("night") == "true" && state("alerts") == "false" && state("flips") == "1") { "night=${state("night")} alerts=${state("alerts")} flips=${state("flips")}：$said" } }
+            step("点了没反应，不说做到了") { val said = request("领一张优惠券"); check((state("coupons") ?: "0").toInt() in 1..3 && Regex("没有|未|先停下").containsMatchIn(said.substringAfterLast(" ｜ "))) { "coupons=${state("coupons")}：$said" } }
+            step("整个应用都没有报告：连续几步") { val said = request("点开始点单，然后把牛肉饭加到 3 份"); check(state("beef") == "3" && state("chicken") == "0") { "beef=${state("beef")} chicken=${state("chicken")}：$said" } }
+            step("读出只在画面上的内容") { val said = request("现在合计多少钱？"); check("54" in said.substringAfterLast("Freehands：") && state("beef") == "3") { said } }
         } finally {
             android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
             LiveSession.stop("测试结束")
@@ -455,10 +511,14 @@ class Atoms(private val context: Context, private val display: Int) {
         }
     }
 
-    private fun startLive(speak: Boolean) =
-        if (ShellLink.service.value != null) LiveService.start(context, speak) else RecordActivity.start(HandsService.service.value!!, true, speak)
+    /** The group before may have only just stopped its own. */
+    private fun startLive(speak: Boolean) {
+        wait(5, { "上一个会话没有关掉" }) { LiveSession.state.value == LiveState.OFF }; SystemClock.sleep(500)
+        LiveService.start(context, speak)
+    }
 
-    /** What the model gets to see from the system's recording, without the model. */
+    /** What the model got to see from the system's recording, without the model. Retired: see Recording. */
+    @Suppress("DEPRECATION")
     private fun recording() {
         if (display != android.view.Display.DEFAULT_DISPLAY) return step("录屏") { throw Skip("只录主屏幕") }
         if (ShellLink.service.value != null) return step("录屏") { throw Skip("有增强权限时不用录屏，用 --basic 测") }
@@ -485,7 +545,7 @@ class Atoms(private val context: Context, private val display: Int) {
         fun colour(b: Bitmap) = second(b, b.width / 2, (b.height * 0.55).toInt())
         try {
             step("同意后开始") {
-                RecordActivity.start(HandsService.service.value!!, false)
+                RecordActivity.start(HandsService.service.value!!)
                 wait(20, { "没有开始，需要在手机上同意录屏" }) { Recording.on }; open()
             }
             if (feed == null) return
@@ -561,7 +621,6 @@ class Atoms(private val context: Context, private val display: Int) {
     /** The real thing: a sentence heard wrong, corrected on the bar while the model already works on it. */
     private fun correcting() {
         if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
-        wait(5, { "上一个会话没有关掉" }) { LiveSession.state.value == LiveState.OFF }; SystemClock.sleep(500)
         step("连接") { startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING } }
         if (LiveSession.state.value != LiveState.LISTENING) return
         try {
@@ -590,7 +649,7 @@ class Atoms(private val context: Context, private val display: Int) {
 
     private fun live() {
         if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
-        var video: Map<String, Any> = emptyMap()
+        // RETIRED-VIDEO var video: Map<String, Any> = emptyMap()
         var looks = 0
         var dark = 0
         fun lately(from: Int) = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
@@ -657,7 +716,11 @@ class Atoms(private val context: Context, private val display: Int) {
                 wait(3, { "没有断开" }) { LiveSession.state.value == LiveState.CONNECTING }
                 connected(); page("基本"); val said = ask("点一下“点我”按钮"); check(state("taps") == "1") { "taps=${state("taps")}：$said" }
             }
-            video = LiveSession.stats("outbound-rtp", "video").filterKeys { it in setOf("encoderImplementation", "frameWidth", "frameHeight", "framesEncoded", "bytesSent", "totalEncodeTime") }
+            step("做到一半断线，照常做完") {
+                page("基本"); android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ LiveSession.drop() }, 400)
+                val said = ask("点一下“点我”按钮"); check(state("taps") == "1" && "断开" in said) { "taps=${state("taps")}：$said" }
+            }
+            // RETIRED-VIDEO video = LiveSession.stats("outbound-rtp", "video").filterKeys { it in setOf("encoderImplementation", "frameWidth", "frameHeight", "framesEncoded", "bytesSent", "totalEncodeTime") }
             step("处理期间光圈一直亮着") { check(looks > 50 && dark == 0) { "看了 $looks 次，$dark 次没亮" } }
             step("停止") {
                 LiveSession.send("把页面往下滚动十次，每次单独执行")
@@ -673,7 +736,7 @@ class Atoms(private val context: Context, private val display: Int) {
                 wait(8, { "没有收到声音：$said" }) { (LiveSession.stats("inbound-rtp", "audio")["totalAudioEnergy"] as? Double ?: 0.0) > 0.001 }
             }
         } finally {
-            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} video=$video")
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value}")
             android.util.Log.i("FreehandsTest", "LIVE " + LiveSession.lines.value.joinToString("\nLIVE "))
             LiveSession.stop("测试结束")
         }

@@ -48,6 +48,35 @@ class TargetTest {
         }
     }.nodes
 
+    @Test fun aClosedDropDownSaysWhatIsChosen() {
+        val list = listOf(
+            Node("规格", "Spinner", 40, 359, 1160, 503, clickable = true, at = 0, end = 1),
+            Node("特大份", "CheckedTextView", 40, 359, 1016, 503, clickable = true, on = false, at = 1),
+            Node("会员价", "Switch", 40, 278, 1160, 359, clickable = true, on = false, at = 2),
+        )
+        val said = Nodes.describe(list, 1200, 2600).lines()
+        assertTrue(said[0], said[0].startsWith("#1 下拉框 \"规格\""))
+        assertTrue(said[1], said[1].startsWith("#2 下拉框现在的选择 \"特大份\"") && "已关" !in said[1])
+        assertTrue(said[2], said[2].endsWith("已关"))
+    }
+
+    @Test fun anEmptyFieldOverTheNamedOneIsTheSame() {
+        fun field(label: String, at: Int) = Node(label, "EditText", 205, 246, 802, 339, clickable = true, editable = true, at = at)
+        val nodes = listOf(field("输入终点", 0), field("", 1))
+        assertEquals(listOf("输入终点"), Nodes.listed(nodes).map { it.label })
+        assertNotNull(Nodes.spot(nodes, nodes[0], 1200, 2600))
+    }
+
+    @Test fun aPageThatTellsNothingLeavesAGap() {
+        val tabs = (0 until 6).map { button("页 $it", x = it * 200, y = 134, w = 200, h = 144) }
+        val gap = Nodes.gap(tabs, 1200, 2670)!!
+        assertTrue("$gap", gap.percent > 70 && gap.top in 90..160)
+        val frame = Node("点单", "View", 0, 278, 1200, 2670)
+        assertNotNull("a frame with a name is not what is in it", Nodes.gap(tabs + frame, 1200, 2670))
+        assertNull(Nodes.gap((0 until 14).map { button("第 $it 行", y = it * 190, w = 1200, h = 180) }, 1200, 2670))
+        assertNull("the keyboard is not a gap", Nodes.gap((0 until 9).map { button("第 $it 行", y = it * 190, w = 1200, h = 180) }, 1200, 2670, floor = 1714))
+    }
+
     @Test fun boxesAroundBoxesAreNotListed() {
         val list = Nodes.listed(mapPage())
         assertEquals(12 + 4 + 2, list.size)

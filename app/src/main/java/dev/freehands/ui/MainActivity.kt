@@ -146,7 +146,7 @@ private fun EnhancedCard(on: Boolean) {
     }
     Section(
         "增强权限",
-        if (on) "系统级触控、按键和截图已可用，还能在后台屏幕里操作应用，实时模式不用再同意录屏。手机重启后需要恢复。"
+        if (on) "系统级触控、按键和截图已可用，还能在后台屏幕里操作应用、直接调用应用提供的功能。手机重启后需要恢复。"
         else "用手机自带的无线调试授权，不需要电脑，也不需要 root。连上 Wi-Fi 后，在“开发者选项 → 无线调试”里选“使用配对码配对设备”（小米叫“输入配对码配对设备”），窗口别关，下拉展开 Freehands 的通知，填入 6 位码。",
     ) {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())

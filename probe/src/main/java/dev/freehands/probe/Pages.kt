@@ -134,6 +134,75 @@ internal fun tripPage(activity: Activity): View = activity.column {
     plan()
 }
 
+/**
+ * A page that draws everything itself, as games and some shops do: to accessibility it is one empty frame. The first
+ * screen keeps the tabs above it, the second (`alone`) leaves nothing at all that has a name.
+ */
+internal class DrawnPage(activity: Activity, private val alone: () -> Unit) : View(activity) {
+    private val d = resources.displayMetrics.density
+    private val pen = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val spots = ArrayList<Pair<RectF, () -> Unit>>()
+    private var night = false
+    private var alerts = false
+    private var menu = false
+    private val counts = intArrayOf(0, 0)
+
+    init { tell() }
+
+    private fun tell() {
+        State.values["night"] = night.toString(); State.values["alerts"] = alerts.toString(); State.values["menu"] = menu.toString()
+        State.values["beef"] = counts[0].toString(); State.values["chicken"] = counts[1].toString()
+    }
+
+    private fun Canvas.words(text: String, x: Float, y: Float, size: Float = 18f, color: Int = Color.BLACK) {
+        pen.color = color; pen.textSize = size * d; drawText(text, x * d, y * d, pen)
+    }
+
+    private fun Canvas.box(l: Float, t: Float, r: Float, b: Float, color: Int, round: Float = 8f, tap: (() -> Unit)? = null) {
+        val at = RectF(l * d, t * d, r * d, b * d)
+        pen.color = color; drawRoundRect(at, round * d, round * d, pen)
+        if (tap != null) spots += at to tap
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        spots.clear()
+        canvas.drawColor(Color.WHITE)
+        val wide = width / d
+        if (!menu) {
+            fun row(y: Float, name: String, on: Boolean, flip: () -> Unit) {
+                canvas.words(name, 24f, y + 26)
+                canvas.box(wide - 84, y + 4, wide - 28, y + 34, if (on) 0xFF1B8A5A.toInt() else 0xFFBBBBBB.toInt(), 15f, flip)
+                canvas.box(if (on) wide - 56 else wide - 82, y + 6, if (on) wide - 30 else wide - 56, y + 32, Color.WHITE, 13f)
+            }
+            canvas.words("设置", 24f, 50f, 26f)
+            row(90f, "消息提醒", alerts) { alerts = !alerts }
+            row(150f, "夜间模式", night) { night = !night; State.add("flips") }
+            canvas.box(24f, 230f, wide - 24, 280f, 0xFF2D6CDF.toInt()) { menu = true; alone() }
+            canvas.words("开始点单", wide / 2 - 36, 262f, 18f, Color.WHITE)
+            canvas.box(24f, 300f, wide - 24, 350f, 0xFFEEEEEE.toInt()) { State.add("coupons") }  // answers nothing
+            canvas.words("领优惠券", wide / 2 - 36, 332f)
+            return
+        }
+        canvas.words("点单", 24f, 70f, 26f)
+        for ((i, dish) in listOf("牛肉饭  ¥18", "鸡腿饭  ¥16").withIndex()) {
+            val y = 120f + i * 90
+            canvas.words(dish, 24f, y + 30)
+            canvas.box(wide - 150, y, wide - 110, y + 40, 0xFFEEEEEE.toInt()) { if (counts[i] > 0) counts[i]-- }
+            canvas.words("−", wide - 136, y + 28, 22f)
+            canvas.words("${counts[i]}", wide - 94, y + 28)
+            canvas.box(wide - 68, y, wide - 28, y + 40, 0xFFFFC83D.toInt()) { counts[i]++ }
+            canvas.words("+", wide - 55, y + 28, 22f)
+        }
+        canvas.words("合计 ¥${counts[0] * 18 + counts[1] * 16}", 24f, height / d - 60, 22f)
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_UP) { spots.firstOrNull { it.first.contains(e.x, e.y) }?.second?.invoke(); tell(); invalidate() }
+        return true
+    }
+}
+
 /** An album: swipe between pictures, double tap or pinch to zoom, hold for a menu. */
 internal fun picturesPage(activity: Activity): View = activity.column {
     val album = Album(activity)

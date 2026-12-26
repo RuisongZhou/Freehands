@@ -57,4 +57,5 @@ dependencies {
     implementation("io.github.webrtc-sdk:android:150.7871.10")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250517")  // the platform's own is only a stub in unit tests
 }

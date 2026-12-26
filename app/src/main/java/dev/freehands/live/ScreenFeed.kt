@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package dev.freehands.live
 
 import android.app.KeyguardManager
@@ -26,7 +28,10 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * A recording also shows Freehands' own light and bar. So there one picture is
  * taken with them out of the way, and that one is sent until the next is due.
+ *
+ * Retired: see [Recording].
  */
+@Deprecated("Not used now: the model gets the list of controls and single screenshots, no video. See RETIRED-VIDEO in the code.")
 class ScreenFeed(private val context: Context, egl: EglBase.Context, private val to: CapturerObserver, private val lost: (String) -> Unit) {
     private val helper = SurfaceTextureHelper.create("freehands-screen", egl)
     private val surface = Surface(helper.surfaceTexture)

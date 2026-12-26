@@ -5,17 +5,12 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.os.SystemClock
 import org.json.JSONObject
-import org.webrtc.CapturerObserver
 import org.webrtc.DataChannel
-import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.ScreenEncoders
-import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
-import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -28,7 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** One WebRTC connection: the screen and the voice go up, a voice and events come back. */
+/** One WebRTC connection: the voice goes up, a voice and events come back. */
 class Peer(private val context: Context, private val heard: (ShortArray, Int, Boolean) -> Unit, private val event: (JSONObject) -> Unit, private val lost: (String) -> Unit) {
     /** While muted, silence is sent: the service needs an unbroken audio stream. */
     @Volatile var muted = true
@@ -39,11 +34,11 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
     @Volatile private var link: PeerConnection.PeerConnectionState? = null
     private val later = android.os.Handler(android.os.Looper.getMainLooper())
 
-    private val egl = EglBase.create()
+    // RETIRED-VIDEO private val egl = EglBase.create()
     private val audio: JavaAudioDeviceModule
     private val factory: PeerConnectionFactory
     private val connection: PeerConnection
-    private val video: org.webrtc.VideoSource
+    // RETIRED-VIDEO private val video: org.webrtc.VideoSource
     private val microphone: org.webrtc.AudioSource
     private val ours: DataChannel
     @Volatile private var theirs: DataChannel? = null
@@ -59,8 +54,9 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
             }
             .createAudioDeviceModule()
         factory = PeerConnectionFactory.builder().setAudioDeviceModule(audio)
-            .setVideoEncoderFactory(ScreenEncoders(egl.eglBaseContext))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext)).createPeerConnectionFactory()
+            // RETIRED-VIDEO .setVideoEncoderFactory(ScreenEncoders(egl.eglBaseContext))
+            // RETIRED-VIDEO .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+            .createPeerConnectionFactory()
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
@@ -68,6 +64,7 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
         connection = factory.createPeerConnection(config, Observer())!!
         microphone = factory.createAudioSource(MediaConstraints())
         connection.addTrack(factory.createAudioTrack("voice", microphone), listOf("phone"))
+        /* RETIRED-VIDEO
         video = factory.createVideoSource(true)
         connection.addTransceiver(
             factory.createVideoTrack("screen", video),
@@ -78,11 +75,12 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
                 encodings.forEach { it.minBitrateBps = 600_000; it.maxBitrateBps = 2_500_000 }
             }
         }
+        */
         ours = connection.createDataChannel(Qwen.CHANNEL, DataChannel.Init().apply { ordered = true }).also(::listen)
     }
 
-    val eglContext: EglBase.Context get() = egl.eglBaseContext
-    val screen: CapturerObserver get() = video.capturerObserver
+    // RETIRED-VIDEO for ScreenFeed: val eglContext: EglBase.Context get() = egl.eglBaseContext
+    // RETIRED-VIDEO for ScreenFeed: val screen: CapturerObserver get() = video.capturerObserver
 
     /** Blocking. Null when connected, else why not. */
     fun connect(key: String): String? {
@@ -121,7 +119,7 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
 
     fun quiet(on: Boolean) = audio.setSpeakerMute(on)
 
-    /** What WebRTC counts for one direction: "outbound-rtp" of "video", "inbound-rtp" of "audio". */
+    /** What WebRTC counts for one direction: "inbound-rtp" of "audio", for example. */
     fun stats(type: String, kind: String): Map<String, Any> {
         val answer = CompletableFuture<Map<String, Any>>()
         connection.getStats { report -> answer.complete(report.statsMap.values.firstOrNull { it.type == type && it.members["kind"] == kind }?.members.orEmpty()) }
@@ -132,11 +130,11 @@ class Peer(private val context: Context, private val heard: (ShortArray, Int, Bo
         if (closed) return
         closed = true
         connection.dispose()
-        video.dispose()
+        // RETIRED-VIDEO video.dispose()
         microphone.dispose()
         factory.dispose()
         audio.release()
-        egl.release()
+        // RETIRED-VIDEO egl.release()
     }
 
     /** Runs on the recording thread, before anything is sent. */

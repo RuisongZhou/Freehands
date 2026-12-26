@@ -12,6 +12,7 @@ import android.media.session.PlaybackState
 import android.os.Binder
 import android.os.Bundle
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.os.Process
 import android.os.SystemClock
@@ -265,6 +266,34 @@ internal class ShellService(
         }
     }
 
+    // ------------------------------------------------------ functions of apps
+
+    override fun functions(): ParcelFileDescriptor {
+        val (from, to) = ParcelFileDescriptor.createPipe()
+        Thread {
+            runCatching {
+                ParcelFileDescriptor.AutoCloseOutputStream(to).use { out ->
+                    val process = ProcessBuilder("cmd", "app_function", "list-app-functions").redirectErrorStream(true).start()
+                    process.outputStream.close()
+                    try { process.inputStream.copyTo(out) } finally { process.destroy() }
+                }
+            }.onFailure { Log.w(TAG, "functions", it) }
+        }.start()
+        return from
+    }
+
+    override fun call(ticket: Int, packageName: String, functionId: String, parameters: String): Bundle {
+        val result = when {
+            epoch.get() != ticket -> Result(false, "已停止")
+            !PACKAGE.matches(packageName) || !FUNCTION.matches(functionId) || !parameters.startsWith("{") -> Result(false, "不能这样调用")
+            else -> run(
+                "cmd", "app_function", "execute-app-function", "--package", packageName, "--function", functionId,
+                "--parameters", parameters, "--timeout-duration", "$CALL_S", seconds = CALL_S + 5L,
+            ) { epoch.get() == ticket }
+        }
+        return Bundle().apply { putBoolean("ok", result.ok); putString("text", result.output.take(MAX_RESULT)) }
+    }
+
     // --------------------------------------------------------------- grants
 
     override fun grant(name: String): String {
@@ -310,11 +339,15 @@ internal class ShellService(
     private class Result(val ok: Boolean, val output: String)
 
     /** Fixed programs with an argument list: no shell ever parses these. */
-    private fun run(vararg command: String): Result = runCatching {
+    private fun run(vararg command: String, seconds: Long = 10, alive: (() -> Boolean)? = null): Result = runCatching {
         val process = ProcessBuilder(*command).redirectErrorStream(true).start()
         process.outputStream.close()
+        if (alive != null) Thread {
+            while (process.isAlive && alive()) SystemClock.sleep(50)
+            process.destroyForcibly()
+        }.start()
         val output = process.inputStream.bufferedReader().readText()
-        val done = process.waitFor(10, TimeUnit.SECONDS)
+        val done = process.waitFor(seconds, TimeUnit.SECONDS)
         if (!done) process.destroyForcibly()
         Result(done && process.exitValue() == 0, output.trim())
     }.getOrElse { Result(false, it.toString()) }
@@ -325,6 +358,9 @@ internal class ShellService(
         const val LIFT_MS = 650  // past the system's long press
         const val REST_MS = 150  // still when it is let go, so it is dropped and not thrown
         val VIEWABLE = Regex("^(https?://|mailto:|content://media/)", RegexOption.IGNORE_CASE)
+        const val CALL_S = 30
+        const val MAX_RESULT = 100_000
+        val FUNCTION = Regex("[A-Za-z_][\\w.$#/:-]{0,300}")
         val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
         val WATCHED = listOf(
             "INJECT_EVENTS", "CAPTURE_VIDEO_OUTPUT", "ADD_TRUSTED_DISPLAY", "ADD_ALWAYS_UNLOCKED_DISPLAY",

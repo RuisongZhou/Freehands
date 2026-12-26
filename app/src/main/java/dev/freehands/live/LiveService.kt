@@ -1,7 +1,6 @@
 package dev.freehands.live
 
 import android.app.Notification
-import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,7 +11,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.IBinder
-import android.os.PowerManager
 import dev.freehands.R
 import dev.freehands.control.Hands
 import dev.freehands.ui.MainActivity
@@ -39,14 +37,16 @@ class LiveService : Service() {
         }
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "实时模式", NotificationManager.IMPORTANCE_LOW))
+        /* RETIRED-VIDEO
         val consent = intent?.getParcelableExtra(SCREEN, Intent::class.java)
         // The type has to be there before the recording begins, and for as long as it lasts.
         val recording = if (consent != null || Recording.on) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
-        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or recording)
+        */
+        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE /* RETIRED-VIDEO or recording */)
         when (intent?.action) {
             START -> {
                 LiveSession.onEnd = { stopSelf() }
-                if (consent != null && LiveSession.state.value == LiveState.OFF) Recording.begin(this, consent, ::recordingEnded)
+                // RETIRED-VIDEO if (consent != null && LiveSession.state.value == LiveState.OFF) Recording.begin(this, consent, ::recordingEnded)
                 LiveSession.start(this, intent.getBooleanExtra(SPEAK, false))
             }
             else -> if (LiveSession.state.value == LiveState.OFF) stopSelf()
@@ -62,11 +62,13 @@ class LiveService : Service() {
         return START_NOT_STICKY
     }
 
+    /* RETIRED-VIDEO
     /** Ended by the system, or by the user in the status bar: that is a stop as well. */
     private fun recordingEnded() {
         val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked || !getSystemService(PowerManager::class.java).isInteractive
         if (locked) LiveSession.stop("手机锁屏，系统结束了录屏。解锁后请再点“开始”") else Hands.stop("录屏已停止")
     }
+    */
 
     override fun onDestroy() {
         scope.cancel()
@@ -82,7 +84,7 @@ class LiveService : Service() {
         val talking = LiveSession.microphone.value
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_hand).setOngoing(true).setOnlyAlertOnce(true)
             .setContentTitle("实时模式：${LiveSession.state.value.title}${if (talking) "，麦克风已开" else ""}")
-            .setContentText(LiveSession.lines.value.lastOrNull() ?: "处理时，屏幕画面会发给 Qwen")
+            .setContentText(LiveSession.lines.value.lastOrNull() ?: "处理时，屏幕内容会发给 Qwen")
             .setContentIntent(PendingIntent.getActivity(this, 19, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
             .addAction(
                 Notification.Action.Builder(icon, "输入指令", intent(TELL, 11, PendingIntent.FLAG_MUTABLE))
@@ -102,14 +104,14 @@ class LiveService : Service() {
         private const val TELL = "tell"
         private const val TEXT = "text"
         private const val SPEAK = "speak"
-        private const val SCREEN = "screen"
+        // RETIRED-VIDEO private const val SCREEN = "screen"
 
         /**
          * Needs the microphone permission, and Freehands on the screen: Android lets no app start this unseen.
-         * Without the shell helper also `consent`, the answer to [Recording.ask].
+         * RETIRED-VIDEO Without the shell helper also `consent: Intent?`, the answer to [Recording.ask], as the extra SCREEN.
          */
-        fun start(context: Context, speak: Boolean = false, consent: Intent? = null) {
-            context.startForegroundService(Intent(context, LiveService::class.java).setAction(START).putExtra(SPEAK, speak).putExtra(SCREEN, consent))
+        fun start(context: Context, speak: Boolean = false) {
+            context.startForegroundService(Intent(context, LiveService::class.java).setAction(START).putExtra(SPEAK, speak))
         }
     }
 }

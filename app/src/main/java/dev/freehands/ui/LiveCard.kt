@@ -1,7 +1,6 @@
 package dev.freehands.ui
 
 import android.Manifest
-import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -31,7 +30,6 @@ import dev.freehands.live.LiveKey
 import dev.freehands.live.LiveService
 import dev.freehands.live.LiveSession
 import dev.freehands.live.LiveState
-import dev.freehands.live.Recording
 
 @Composable
 internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
@@ -45,18 +43,20 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
     var speak by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf("") }
+    /* RETIRED-VIDEO
     val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { answer ->
         val consent = answer.data.takeIf { answer.resultCode == Activity.RESULT_OK }
         if (consent == null) problem = "没有允许录屏，模型看不到屏幕，所以没有开始"
         else { problem = ""; LiveService.start(context, speak, consent) }
     }
+    */
     // The notification carries the stop button; refused, the session still runs.
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] != true) problem = "实时模式需要麦克风权限。开始后麦克风默认是关的"
-        else { problem = ""; if (enhanced) LiveService.start(context, speak) else screen.launch(Recording.ask(context)) }
+        else { problem = ""; LiveService.start(context, speak) }  // RETIRED-VIDEO if (!enhanced) screen.launch(Recording.ask(context))
     }
     Section(
-        "实时模式", "说一句或打一句，Qwen 看着屏幕替你操作。处理期间，屏幕画面和控件文字会发给阿里云；麦克风打开后，声音也会一直发送。",
+        "实时模式", "说一句或打一句，Qwen 看着屏幕替你操作。处理期间，屏幕上的控件文字会发给阿里云，需要看图时再加一张截图；麦克风打开后，声音也会一直发送。",
     ) {
         if (!hasKey) {
             OutlinedTextField(
@@ -68,17 +68,14 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
         }
         if (state == LiveState.OFF) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("用语音回答（会慢一些）", Modifier.weight(1f))
+                Text("用语音回答", Modifier.weight(1f))
                 Switch(speak, { speak = it })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button({ permission.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)) }, enabled = basic || enhanced) { Text("开始") }
                 TextButton({ LiveKey.clear(context); hasKey = false }) { Text("删除 API Key") }
             }
-            if (!enhanced) Text(
-                if (basic) "没有增强权限，会用系统录屏来看屏幕：每次开始都要你同意一次，锁屏后自动结束。" else "需要先开启基础权限",
-                style = MaterialTheme.typography.bodySmall,
-            )
+            if (!enhanced && !basic) Text("需要先开启基础权限", style = MaterialTheme.typography.bodySmall)
         } else {
             Text(state.title, color = MaterialTheme.colorScheme.primary)
             Row(verticalAlignment = Alignment.CenterVertically) {

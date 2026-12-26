@@ -32,6 +32,9 @@ data class Node(
     fun contains(x: Int, y: Int) = x in left until right && y in top until bottom
 }
 
+/** A part of the screen, in thousandths of its width and height, and its share of the whole in percent. */
+data class Gap(val left: Int, val top: Int, val right: Int, val bottom: Int, val percent: Int)
+
 object Nodes {
     sealed interface Match {
         data class One(val node: Node) : Match
@@ -65,9 +68,12 @@ object Nodes {
 
     /** What a finger coming down there would press instead of the node: something above it that is not a part of it. */
     fun covering(nodes: List<Node>, node: Node, x: Int, y: Int): Node? = nodes.firstOrNull {
-        it.contains(x, y) && (it.window < node.window ||
+        it.contains(x, y) && !twins(it, node) && (it.window < node.window ||
             it.window == node.window && it.at > node.end && (it.clickable || it.editable) && !(it.web && node.web))  // a page has an order of its own
     }
+
+    /** Some apps lay an empty field over the one that has the name. To a finger they are one. */
+    private fun twins(a: Node, b: Node) = a.editable && b.editable && a.window == b.window && a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 
     /** Where a finger reaches it: the middle, or another part when something lies over that. Null when no part is free. */
     fun spot(nodes: List<Node>, node: Node, width: Int, height: Int): Pair<Int, Int>? {
@@ -89,7 +95,7 @@ object Nodes {
      */
     fun listed(nodes: List<Node>): List<Node> {
         val real = nodes.filter { minOf(it.right - it.left, it.bottom - it.top) >= THIN }
-        val named = real.filter { it.label.isNotEmpty() || it.editable || it.password }
+        val named = real.filter { n -> n.label.isNotEmpty() || n.password || n.editable && real.none { it.label.isNotEmpty() && twins(it, n) } }
         val once = named.groupBy { it.window to it.label }.values.flatMap { same ->
             if (same[0].label.isEmpty()) same
             else same.filterIndexed { i, a -> same.withIndex().none { (j, b) -> j != i && inside(a, b) && (b.area > a.area || better(b, j, a, i)) } }
@@ -104,10 +110,17 @@ object Nodes {
 
     /** The list as the model reads it, with places as in [Relative]. Too long, it loses plain text first, then whatever comes last, and says so. */
     fun describe(list: List<Node>, width: Int, height: Int, limit: Int = 5000): String {
+        val drops = list.filter { it.role == "Spinner" }
         val lines = list.mapIndexed { i, n ->
-            val kind = if (n.editable) "输入框" else if (n.clickable) "可点" else "文字"
+            // Closed, a drop-down holds the choice made as one more thing to press, and says of it that it is off.
+            val chosen = drops.any { n.within(it) }
+            val kind = if (n.editable) "输入框" else if (chosen) "下拉框现在的选择" else if (n.role == "Spinner") "下拉框" else if (n.clickable) "可点" else "文字"
             val label = if (n.password) "（密码框）" else n.label.replace('\n', ' ').take(60)
-            val state = (if (n.on == null) "" else if (n.on) " 已开" else " 已关") + if (n.selected) " 已选中" else ""
+            val state = when {
+                chosen || n.on == null -> ""
+                n.role in PICKS -> if (n.on) " 已选中" else " 未选"
+                else -> if (n.on) " 已开" else " 已关"
+            } + if (n.selected && n.on == null) " 已选中" else ""
             "#${i + 1} $kind \"$label\" (${Relative.of(n.centerX, width)},${Relative.of(n.centerY, height)})$state\n"
         }
         var size = lines.sumOf { it.length }
@@ -119,17 +132,72 @@ object Nodes {
         return lines.filterIndexed { i, _ -> i !in out }.joinToString("") + if (out.isEmpty()) "" else "（还有 ${out.size} 个没有列出，滚动后再看）\n"
     }
 
+    const val UNCHANGED = "控件没有变化"
+
     /** What a step did to the screen, in words: the best sign of whether it worked. */
     fun change(before: List<Node>, after: List<Node>): String {
-        val (a, b) = listOf(before, after).map { all -> all.map { it.label.replace('\n', ' ').take(16) }.filter { it.isNotEmpty() }.toSet() }
+        val (a, b) = names(before) to names(after)
         val turned = after.filter { n -> n.on != null && n.label.isNotEmpty() && before.any { it.label == n.label && it.on != null && it.on != n.on } }
             .map { "${it.label.take(16)}：${if (it.on == true) "关→开" else "开→关"}" }
         fun few(what: String, all: Set<String>) = if (all.isEmpty()) null else "$what：${all.take(6).joinToString("、")}${if (all.size > 6) "等" else ""}"
         return when {
-            a == b && turned.isEmpty() -> "控件没有变化"
-            (a intersect b).size * 10 < (a + b).size * 3 -> "换了一页"
+            a == b && turned.isEmpty() -> UNCHANGED
+            turned(before, after) -> "换了一页"
             else -> (turned + listOfNotNull(few("不见了", a - b), few("新出现", b - a))).joinToString("；")
         }
+    }
+
+    private fun names(all: List<Node>) = all.map { it.label.replace('\n', ' ').take(16) }.filter { it.isNotEmpty() }.toSet()
+
+    /** Whether it is another page: little of what was on it is still there. */
+    fun turned(before: List<Node>, after: List<Node>): Boolean {
+        val (a, b) = names(before) to names(after)
+        return (a intersect b).size * 10 < (a + b).size * 3
+    }
+
+    private val PICKS = setOf("CheckedTextView", "RadioButton", "CheckBox")
+    /**
+     * The largest part of the screen above `floor` about which nothing is said, when it is a big one. An app
+     * that draws its own page reports a frame, perhaps with a name, and not what is in it.
+     */
+    fun gap(list: List<Node>, width: Int, height: Int, floor: Int = height): Gap? {
+        val (top, bottom) = height / 20 to minOf(floor, height * 19 / 20)
+        if (width <= 0 || bottom - top < height / 4) return null
+        val told = Array(ROWS) { BooleanArray(COLUMNS) }
+        for (n in list) {
+            if (n.label.isEmpty() && !n.editable && !n.password) continue
+            if (n.area * 6 > width.toLong() * height && n.label.length < 40) continue  // a frame; a long text does fill its place
+            for (r in 0 until ROWS) for (c in 0 until COLUMNS) {
+                val (y, x) = top + (bottom - top) * r / ROWS to width * c / COLUMNS
+                if (n.top < y + (bottom - top) / ROWS && n.bottom > y && n.left < x + width / COLUMNS && n.right > x) told[r][c] = true
+            }
+        }
+        var best: Gap? = null
+        for (left in 0 until COLUMNS) for (right in left + 1..COLUMNS) {
+            var from = 0
+            for (r in 0..ROWS) if (r == ROWS || (left until right).any { told[r][it] }) {
+                val share = (right - left) * (r - from) * 100L * (bottom - top) / (COLUMNS * ROWS * height.toLong())
+                if (share > (best?.percent ?: 0)) {
+                    fun y(row: Int) = Relative.of(top + (bottom - top) * row / ROWS, height)
+                    best = Gap(left * 1000 / COLUMNS, y(from), right * 1000 / COLUMNS, y(r), share.toInt())
+                }
+                from = r + 1
+            }
+        }
+        return best?.takeIf { it.percent >= BIG }
+    }
+
+    private const val ROWS = 20
+    private const val COLUMNS = 6
+    private const val BIG = 30
+    private val DIGITS = Regex("\\d+")
+
+    fun words(all: List<Node>, exact: Boolean = false) =
+        all.filter { it.label.isNotEmpty() }.map { Triple(if (exact) it.label else it.label.replace(DIGITS, "0"), it.on, it.selected) }.toSet()
+
+    /** Whether the screen says the same, apart from numbers: a clock or a count going on is not another page. `exact`: numbers too. */
+    fun same(before: List<Node>, after: List<Node>, exact: Boolean = false): Boolean {
+        return words(before, exact) == words(after, exact)
     }
 
     /** Lines and gaps, in pixels. */

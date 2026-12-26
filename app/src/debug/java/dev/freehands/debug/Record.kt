@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package dev.freehands.debug
 
 import android.app.Activity
@@ -10,10 +12,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Bundle
 import dev.freehands.R
-import dev.freehands.live.LiveService
 import dev.freehands.live.Recording
 
-/** For tests: asks for the recording as the app does, then starts the live session, or only the recording. */
+/** For the test of the retired recording: asks for it as the app did, then starts it. */
 class RecordActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -22,20 +23,15 @@ class RecordActivity : Activity() {
 
     @Deprecated("the test needs no androidx activity")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        if (result == RESULT_OK && data != null) {
-            if (intent.getBooleanExtra(LIVE, false)) LiveService.start(this, intent.getBooleanExtra(SPEAK, false), data)
-            else startForegroundService(Intent(this, RecordService::class.java).putExtra(CONSENT, data))
-        }
+        if (result == RESULT_OK && data != null) startForegroundService(Intent(this, RecordService::class.java).putExtra(CONSENT, data))
         finish()
     }
 
     companion object {
-        private const val LIVE = "live"
-        private const val SPEAK = "speak"
         const val CONSENT = "consent"
 
-        fun start(from: Context, live: Boolean, speak: Boolean = false) = from.startActivity(
-            Intent(from, RecordActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK).putExtra(LIVE, live).putExtra(SPEAK, speak),
+        fun start(from: Context) = from.startActivity(
+            Intent(from, RecordActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK),
         )
     }
 }

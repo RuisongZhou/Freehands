@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- For the test of the retired recording only; the app itself does not ask for it. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <application android:networkSecurityConfig="@xml/network_debug">
         <activity android:name=".debug.RecordActivity" android:exported="false" android:taskAffinity="dev.freehands.record"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
