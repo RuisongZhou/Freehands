@@ -63,7 +63,8 @@ object Ink {
         return result
     }
 
-    private fun layout() = WindowManager.LayoutParams(
+    /** A window over the whole screen that takes no touch and no focus. */
+    internal fun layout(name: String = "Freehands drawings") = WindowManager.LayoutParams(
         WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -72,7 +73,7 @@ object Ink {
     ).apply {
         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         fitInsetsTypes = 0
-        title = "Freehands drawings"
+        title = name
     }
 
     @SuppressLint("ViewConstructor")

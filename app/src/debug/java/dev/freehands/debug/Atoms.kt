@@ -11,6 +11,7 @@ import dev.freehands.access.HandsService
 import dev.freehands.access.Node
 import dev.freehands.access.Nodes
 import dev.freehands.control.Hands
+import dev.freehands.draw.Glow
 import dev.freehands.live.LiveKey
 import dev.freehands.live.LiveService
 import dev.freehands.live.LiveSession
@@ -204,6 +205,7 @@ class Atoms(private val context: Context, private val display: Int) {
             for (y in 0 until now.height step 6) for (x in 0 until now.width step 6) if (now.getPixel(x, y) != clean.getPixel(x, y)) n++
             n
         }
+        val wide = Hands.size(display)!!.let { it[0] > it[1] }  // a desktop screen has no portrait to go back to
         step("画框、圆、箭头、标签") {
             act("box ${b.left} ${b.top} ${b.right - b.left} ${b.bottom - b.top} \"点这里\"")
             act("circle ${b.centerX} ${b.bottom + 300} 120"); act("arrow 200 ${b.bottom + 500} ${b.centerX} ${b.bottom + 40} \"然后\""); act("step 1 200 ${b.bottom + 700} \"第一步\"")
@@ -211,6 +213,35 @@ class Atoms(private val context: Context, private val display: Int) {
         }
         step("回答卡片") { act("answer \"先选规格，再点提交。\""); until("没有卡片") { changed() > 3000 } }
         step("标注不挡操作") { act("tap \"点我\""); expect("taps", "1") }
+        step("执行光圈") {
+            if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
+            act("clear")
+            act("wait 700"); val hidden = edges()
+            check(Glow.shown) { "执行时没有光圈" }; check(hidden < 0.1) { "光圈进了截图：$hidden" }
+            until("做完后光圈没有消失") { !Glow.shown }
+            // Coming and going at every moment of its life.
+            repeat(8) { n -> act("wait 1"); SystemClock.sleep(n * 70L); Hands.stop("测试"); SystemClock.sleep(n * 37L % 260) }
+            until("反复开关后光圈没有消失") { !Glow.shown }
+            Glow.inCaptures = true
+            try {
+                act("wait 700"); val seen = edges(); shot("光圈"); check(seen > 0.3) { "屏幕四周没有颜色：$seen" }
+                val t = SystemClock.uptimeMillis(); Hands.stop("测试"); until("停止后光圈还在") { !Glow.shown }
+                check(SystemClock.uptimeMillis() - t < 600) { "停止后 ${SystemClock.uptimeMillis() - t} 毫秒才熄灭" }
+            } finally { Glow.inCaptures = false }
+        }
+        step("横屏时的光圈") {
+            if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
+            Glow.inCaptures = true
+            try {
+                page("控件")  // lit in portrait, still lit while the screen turns
+                act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
+                act("wait 900"); shot("光圈-横屏")
+                val sides = sides(); check(sides.all { it > 0.3 }) { "左右上下的颜色：$sides" }
+            } finally { Glow.inCaptures = false }
+            until("光圈没有消失") { !Glow.shown }
+            act("wait 700"); val hidden = edges(); check(hidden < 0.1) { "横屏时光圈进了截图：$hidden" }
+            page("基本"); until("没有转回竖屏") { Hands.size(display)!!.let { it[0] < it[1] } || wide }
+        }
         step("清除标注") { act("tap \"基本\""); act("clear"); until("还有残留") { changed() < 1500 } }
     }
 
@@ -232,6 +263,8 @@ class Atoms(private val context: Context, private val display: Int) {
     private fun live() {
         if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
         var video: Map<String, Any> = emptyMap()
+        var looks = 0
+        var dark = 0
         fun lately(from: Int) = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
         /** Says or types something and waits until the model has finished with it. */
         fun ask(text: String?, wav: String? = null, seconds: Int = 40): String {
@@ -239,9 +272,14 @@ class Atoms(private val context: Context, private val display: Int) {
             if (text != null) LiveSession.send(text) else LiveSession.hear(voice(wav!!))
             val end = SystemClock.uptimeMillis() + seconds * 1000
             var worked = false
+            var since = 0L
             while (SystemClock.uptimeMillis() < end) {
                 val state = LiveSession.state.value
-                if (state == LiveState.WORKING) worked = true
+                if (state == LiveState.WORKING) {
+                    if (!worked) { worked = true; since = SystemClock.uptimeMillis() }
+                    // Also while the model thinks and no line runs.
+                    if (SystemClock.uptimeMillis() - since > 400) { looks++; if (!Glow.shown) dark++ }
+                }
                 if (worked && state == LiveState.LISTENING) return lately(from)
                 check(state != LiveState.OFF) { "会话断了：${lately(from)}" }
                 SystemClock.sleep(40)
@@ -306,6 +344,7 @@ class Atoms(private val context: Context, private val display: Int) {
                 connected(); page("基本"); val said = ask("点一下“点我”按钮"); check(state("taps") == "1") { "taps=${state("taps")}：$said" }
             }
             video = LiveSession.stats("outbound-rtp", "video").filterKeys { it in setOf("encoderImplementation", "frameWidth", "frameHeight", "framesEncoded", "bytesSent", "totalEncodeTime") }
+            step("处理期间光圈一直亮着") { check(looks > 50 && dark == 0) { "看了 $looks 次，$dark 次没亮" } }
             step("停止") {
                 LiveSession.send("把页面往下滚动十次，每次单独执行")
                 wait(20, { "没有开始" }) { number("scrollY") > 0 }
@@ -343,6 +382,17 @@ class Atoms(private val context: Context, private val display: Int) {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** How colourful the outermost pixels of the left, right, top and bottom edges are, 0 to 1. The test pages are grey there. */
+    private fun sides(): List<Double> {
+        val s = Hands.capture(display, 4096)!!
+        val hsv = FloatArray(3)
+        fun mean(points: List<Pair<Int, Int>>) = points.map { (x, y) -> Color.colorToHSV(s.getPixel(x, y), hsv); hsv[1].toDouble() }.average()
+        val down = (s.height / 4 until s.height * 3 / 4 step 20).toList()
+        val across = (s.width / 4 until s.width * 3 / 4 step 20).toList()
+        return listOf(mean(down.map { 3 to it }), mean(down.map { s.width - 4 to it }), mean(across.map { it to 3 }), mean(across.map { it to s.height - 4 }))
+    }
+    private fun edges() = sides().take(2).average()
 
     private fun unlocked() {
         if (context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) throw Skip("手机锁着时系统不让读剪贴板，解锁后再测")
@@ -414,9 +464,9 @@ class Atoms(private val context: Context, private val display: Int) {
         return if (hsv[1] < 0.5 || hsv[2] < 0.5) -1 else Math.round(hsv[0] / 30) % 12
     }
 
-    private fun shot() {
+    private fun shot(name: String = suite) {
         val picture = Hands.capture(display) ?: return
-        File(context.filesDir, "shots").apply { mkdirs() }.resolve("$suite.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 90, it) }
+        File(context.filesDir, "shots").apply { mkdirs() }.resolve("$name.png").outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 90, it) }
     }
 
     companion object {

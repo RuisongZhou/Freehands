@@ -12,10 +12,16 @@ import android.util.Log
 import dev.freehands.adb.AdbLink
 import dev.freehands.control.Hands
 import dev.freehands.control.StatusService
+import dev.freehands.draw.Glow
+import dev.freehands.live.LiveSession
+import dev.freehands.live.LiveState
 import dev.freehands.shell.ShellLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -24,10 +30,17 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Hands.init(this)
+        scope.launch { lightLiveWork() }
         scope.launch {
             // Show the notification with its Stop button for as long as the helper is on.
             ShellLink.service.collect { if (it != null) StatusService.start(this@App) else StatusService.stop(this@App) }
         }
+    }
+
+    /** The model thinks between two lines; the work goes on, and so does the light. */
+    private suspend fun lightLiveWork() {
+        LiveSession.state.map { it == LiveState.WORKING }.distinctUntilChanged().dropWhile { !it }
+            .collect { working -> if (working) Glow.begin() else Glow.end() }
     }
 
     companion object {

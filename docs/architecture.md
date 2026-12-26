@@ -24,7 +24,7 @@ flowchart TD
 | `live/` | 实时模式，见 [realtime.md](realtime.md) |
 | `web/` | 内置浏览器，页面里的脚本是 `assets/web_agent.js` |
 | `media/` | 截图存取、剪贴板图片、朗读 |
-| `draw/` | 屏幕标注 |
+| `draw/` | 屏幕标注，执行时的光圈 |
 | `adb/` | 在手机上配对、启动和恢复助手 |
 | `check/` | 自检 |
 | `probe/` | 靶子应用，记录自己真正收到了什么 |
@@ -56,3 +56,4 @@ flowchart TD
 - **Android 17 的 cgroup**：助手无法脱离调试服务的进程组，全部调试关闭时会一起结束。
 - **Android 17 的屏幕分组**：虚拟屏幕总是归入主屏幕分组（`DisplayGroupAllocator`），会随手机一起息屏。
 - **`ACCESS_COMPUTER_CONTROL`**：Android 17 源码的 Shell 清单里声明了它，模拟器上没有授予，小米 14（澎湃 OS 4）上授予了。
+- **自己画的 Surface**：用 `lockHardwareCanvas` 时，窗口拆除后渲染线程可能还在用它，Android 17 模拟器上会崩溃。光圈改用自己的 `HardwareRenderer`，在 `surfaceDestroyed` 里先停掉再放手。

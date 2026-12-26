@@ -21,6 +21,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.SurfaceControl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
@@ -77,6 +78,8 @@ internal class ShellService(
     }
 
     override fun endStream() = screens.endStream()
+
+    override fun keepOutOfCaptures(surface: SurfaceControl) = Hidden.skipInCaptures(surface)
 
     override fun capture(displayId: Int, maxEdge: Int): Bitmap? =
         runCatching { screens.capture(displayId, maxEdge.coerceIn(64, 4096)) }

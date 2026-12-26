@@ -73,6 +73,7 @@ internal fun controlsPage(activity: Activity): View = activity.column {
         addView(row)
         setOnScrollChangeListener { _, x, _, _, _ -> State.values["scrollX"] = x.toString() }
     })
+    button("横屏") { activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
 }
 
 private fun Context.slider(name: String, max: Int, onUser: (Int, SeekBar) -> Unit) = SeekBar(this).apply {

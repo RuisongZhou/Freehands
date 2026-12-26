@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.view.InputEvent
 import android.view.Surface
+import android.view.SurfaceControl
 
 /** Every hidden framework call the shell helper makes, in one place. */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
@@ -53,6 +54,11 @@ internal object Hidden {
         return DisplayManager::class.java
             .getMethod("createVirtualDisplay", String::class.java, int, int, int, Surface::class.java)
             .invoke(null, name, w, h, displayId, surface) as VirtualDisplay
+    }
+
+    fun skipInCaptures(surface: SurfaceControl) = SurfaceControl.Transaction().use {
+        it.javaClass.getMethod("setSkipScreenshot", SurfaceControl::class.java, Boolean::class.javaPrimitiveType).invoke(it, surface, true)
+        it.apply()
     }
 
     private fun service(name: String, stub: String): Any {

@@ -3,6 +3,7 @@ package dev.freehands.shell;
 import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.view.Surface;
+import android.view.SurfaceControl;
 
 /**
  * The whole surface of the shell-uid helper. It has no "run this command"
@@ -45,6 +46,8 @@ interface IShellService {
     /** Shows a display on the app's surface until endStream, or until the app is gone. One at a time. */
     boolean stream(int displayId, int width, int height, in Surface target) = 42;
     void endStream() = 43;
+    /** The app's own surface stays on the screen, and out of screenshots and mirrors. */
+    void keepOutOfCaptures(in SurfaceControl surface) = 44;
 
     /** MediaCommand on a playing app; an empty package means the latest one. Returns what plays now. */
     Bundle media(String command, String packageName, long positionMs) = 41;

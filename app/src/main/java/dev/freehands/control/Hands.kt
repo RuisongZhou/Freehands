@@ -25,6 +25,7 @@ import dev.freehands.action.Key
 import dev.freehands.action.MediaCommand
 import dev.freehands.action.Parsed
 import dev.freehands.action.Shape
+import dev.freehands.draw.Glow
 import dev.freehands.draw.Ink
 import dev.freehands.live.LiveSession
 import dev.freehands.media.Photos
@@ -103,6 +104,7 @@ object Hands {
         Log.i(TAG, "stop: $why")
         LiveSession.stop("已停止：$why")
         Ink.clearAll()
+        Glow.off()
         if (front.isHeld) front.release()
         stops.value = why
     }
@@ -179,15 +181,19 @@ object Hands {
             is Parsed.Ok -> parsed.action
         }
         val mine = epoch.get()
-        return synchronized(turn) {
-            val outcome = runCatching {
-                // Taken before the check below: a stop from here on voids it on the helper's side too.
-                val helper = shell?.let { Helper(it, it.ticket()) }
-                if (epoch.get() != mine) return Outcome(false, detail = "已停止")
-                act(action, displayId, confirmed, mine, helper)
-            }.getOrElse { Outcome(false, detail = "执行出错：${it.message ?: it.javaClass.simpleName}") }
-            if (epoch.get() != mine && !outcome.ok) Outcome(false, outcome.via, "已停止") else outcome
-        }
+        val lit = displayId == Display.DEFAULT_DISPLAY && !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        if (lit) Glow.begin()
+        return try { synchronized(turn) { inTurn(action, displayId, confirmed, mine) } } finally { if (lit) Glow.end() }
+    }
+
+    private fun inTurn(action: Action, displayId: Int, confirmed: Boolean, mine: Int): Outcome {
+        val outcome = runCatching {
+            // Taken before the check below: a stop from here on voids it on the helper's side too.
+            val helper = shell?.let { Helper(it, it.ticket()) }
+            if (epoch.get() != mine) return Outcome(false, detail = "已停止")
+            act(action, displayId, confirmed, mine, helper)
+        }.getOrElse { Outcome(false, detail = "执行出错：${it.message ?: it.javaClass.simpleName}") }
+        return if (epoch.get() != mine && !outcome.ok) Outcome(false, outcome.via, "已停止") else outcome
     }
 
     /** The shell helper with the ticket of the line being run. */
