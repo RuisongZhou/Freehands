@@ -12,6 +12,7 @@ import dev.freehands.access.Node
 import dev.freehands.access.Nodes
 import dev.freehands.control.Hands
 import dev.freehands.draw.Glow
+import dev.freehands.live.Caption
 import dev.freehands.live.LiveKey
 import dev.freehands.live.LiveService
 import dev.freehands.live.LiveSession
@@ -40,7 +41,7 @@ class Atoms(private val context: Context, private val display: Int) {
     private val suites: Map<String, () -> Unit> = linkedMapOf(
         "触控" to ::touch, "文字" to ::text, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
         "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online,
-        "实时" to ::live,
+        "悬浮条" to ::caption, "实时" to ::live, "实时改句" to ::correcting,
     )
 
     fun run(wanted: List<String>) {
@@ -48,7 +49,7 @@ class Atoms(private val context: Context, private val display: Int) {
         val start = SystemClock.uptimeMillis()
         for ((name, body) in suites) {
             // Live costs money and sends the screen out: only when asked for by name.
-            if (if (wanted.isEmpty()) name == "实时" else name !in wanted) continue
+            if (if (wanted.isEmpty()) name.startsWith("实时") else name !in wanted) continue
             suite = name
             runCatching(body).onFailure { record("（中断）", "失败", it.toString(), 0) }
             shot()
@@ -257,6 +258,120 @@ class Atoms(private val context: Context, private val display: Int) {
             act("web open \"https://www.baidu.com\"")
             val field = Regex("#(\\d+) field").find(read())?.groupValues?.get(1) ?: error("没有搜索框：${read().take(300)}")
             act("web type #$field \"安卓\""); act("web submit", confirmed = true); act("web wait \"安卓\""); check(read().length > 500) { read().take(200) }
+        }
+    }
+
+    /** The bar over other apps, without a model: only the state it shows is made up. */
+    private fun caption() {
+        if (display != android.view.Display.DEFAULT_DISPLAY) return step("显示") { throw Skip("悬浮条只在主屏幕上") }
+        if (LiveSession.state.value != LiveState.OFF) error("实时模式正开着")
+        val sent = java.util.concurrent.LinkedBlockingQueue<String>()
+        context.getSharedPreferences("caption", Context.MODE_PRIVATE).edit().clear().commit()
+        page("基本")
+        val clean = Hands.capture(display, 4096)!!
+        fun again() { LiveSession.state.value = LiveState.OFF; until("悬浮条没有收起") { Caption.at == null }; LiveSession.state.value = LiveState.LISTENING; until("悬浮条没有回来") { Caption.at != null }; SystemClock.sleep(700) }
+        fun different(): Int { val bar = Caption.at!!; val now = Hands.capture(display, 4096)!!; var n = 0
+            for (y in bar.top until bar.bottom step 4) for (x in bar.left until bar.right step 4) if (now.getPixel(x, y) != clean.getPixel(x, y)) n++
+            return n }
+        try {
+            Caption.submit = { sent.put(it ?: "取消") }
+            step("盖在别的应用上") {
+                LiveSession.heard.value = "点一下点我"; LiveSession.state.value = LiveState.LISTENING
+                until("没有出现") { Caption.at != null && HandsService.service.value!!.sees(Caption.NAME) }
+                check(front() == PROBE) { "前台变成了 ${front()}" }
+            }
+            step("画出来了，但不进截图") {
+                Glow.inCaptures = true
+                try { again(); shot("悬浮条-样子"); check(different() > 3000) { "屏幕上没有画出来：${different()}" } } finally { Glow.inCaptures = false }
+                again(); check(different() < 200) { "截图里有 ${different()} 处不同" }
+            }
+            step("它上面的字不会被当成按钮") {
+                check(Hands.nodes(display).orEmpty().none { it.label == "点一下点我" || it.label == "停止" }) { "控件列表里有悬浮条" }
+                act("tap \"点我\""); expect("taps", "1")
+            }
+            step("不挡住下面的按钮") {
+                val tab = node("控件"); check(Caption.at!!.contains(tab.centerX, tab.centerY)) { "按钮没有被盖住，测不了：${Caption.at} $tab" }
+                act("tap ${tab.centerX} ${tab.centerY}"); expect("page", "控件")
+                until("让开后没有回来") { HandsService.service.value!!.sees(Caption.NAME) }
+            }
+            step("点一下，弹出键盘") { finger("修改刚才说的话"); until("没有打开") { Caption.editing }; wait(6, { "键盘没有出来" }) { HandsService.service.value?.keyboardTop(display) != null }; SystemClock.sleep(900) }
+            HandsService.service.value!!.let { s -> val full = Hands.capture(display); full?.let { b -> File(context.filesDir, "shots/悬浮条-修改.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 90, it) } } }
+            step("改字，发送") {
+                val service = HandsService.service.value!!
+                check(service.fieldText(display) == "点一下点我") { "输入框里是 ${service.fieldText(display)}" }
+                check(service.selectAll(display) && service.insertText(display, "点一下长按我")) { "打不进字" }
+                until("没有改成") { service.fieldText(display) == "点一下长按我" }
+                finger("发送"); check(sent.poll(3, java.util.concurrent.TimeUnit.SECONDS) == "点一下长按我") { "没有发出去" }
+                until("没有关上") { !Caption.editing && Caption.at != null }
+            }
+            step("返回键取消") {
+                finger("修改刚才说的话"); until("没有打开") { Caption.editing }; SystemClock.sleep(900)
+                act("press back"); if (Caption.editing) { SystemClock.sleep(600); act("press back") }  // the first may only fold the keyboard
+                check(sent.poll(3, java.util.concurrent.TimeUnit.SECONDS) == "取消") { "没有取消" }; expect("page", "控件")
+            }
+            step("收起、拖动、展开") {
+                until("没有回来") { Caption.at != null }; finger("收起"); until("没有收起") { Caption.at!!.width() < 300 }; SystemClock.sleep(500)
+                val c = Caption.at!!; val shell = ShellLink.service.value!!
+                shell.swipe(shell.ticket(), display, c.exactCenterX(), c.exactCenterY(), 300f, 1200f, 500)
+                until("没有拖动：${Caption.at}") { Caption.at!!.let { abs(it.centerY() - 1200) < 150 && it.centerX() < 500 } }; SystemClock.sleep(500)
+                finger("展开"); until("没有展开") { Caption.at!!.width() > 600 }
+            }
+            step("转横屏后还在屏幕里") {
+                act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
+                until("跑到屏幕外了：${Caption.at} ${Hands.size(display)!!.toList()}") { val b = Caption.at!!; val s = Hands.size(display)!!; b.left >= 0 && b.top >= 0 && b.right <= s[0] && b.bottom <= s[1] }
+                SystemClock.sleep(600)
+            }
+            step("停止后消失") { finger("停止"); LiveSession.state.value = LiveState.OFF; until("还在") { Caption.at == null } }
+        } finally {
+            Glow.inCaptures = false
+            Caption.submit = LiveSession::release
+            LiveSession.state.value = LiveState.OFF
+            context.getSharedPreferences("caption", Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
+
+    /** A real touch, as from the user: not through Hands, whose touches the bar lets pass. */
+    private fun finger(label: String) {
+        val spot = android.graphics.Rect()
+        fun find(n: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+            if (n.contentDescription?.toString() == label || n.text?.toString() == label) { n.getBoundsInScreen(spot); return !spot.isEmpty }
+            return (0 until n.childCount).any { i -> n.getChild(i)?.let(::find) == true }
+        }
+        until("悬浮条上没有“$label”") {
+            HandsService.service.value!!.clearCache()
+            HandsService.service.value!!.windows.any { w -> w.root?.takeIf { it.contentDescription == Caption.NAME }?.let(::find) == true }
+        }
+        val shell = ShellLink.service.value!!
+        check(shell.press(shell.ticket(), display, spot.exactCenterX(), spot.exactCenterY(), 60)) { "点不到“$label”" }
+    }
+
+    /** The real thing: a sentence heard wrong, corrected on the bar while the model already works on it. */
+    private fun correcting() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        wait(5, { "上一个会话没有关掉" }) { LiveSession.state.value == LiveState.OFF }; SystemClock.sleep(500)
+        step("连接") { LiveService.start(context, speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING } }
+        if (LiveSession.state.value != LiveState.LISTENING) return
+        try {
+            page("控件")
+            step("说错后在悬浮条里改") {
+                LiveSession.hear(voice("voice-switch.wav"))
+                wait(15, { "没有识别出来" }) { LiveSession.heard.value.orEmpty().contains("开关") }
+                finger("修改刚才说的话"); until("没有打开") { Caption.editing }
+                val service = HandsService.service.value!!
+                until("输入框没有焦点") { service.fieldText(display).orEmpty().contains("开关") }
+                val switched = state("switch")
+                SystemClock.sleep(3500)
+                check(state("switch") == switched && LiveSession.state.value == LiveState.LISTENING) { "打开修改后还在操作" }
+                check(service.selectAll(display) && service.insertText(display, "点一下弹出对话框")) { "打不进字" }
+                until("没有改成") { service.fieldText(display) == "点一下弹出对话框" }
+                finger("发送")
+                wait(25, { "没有按新的做：${LiveSession.lines.value}" }) { Hands.nodes(display).orEmpty().any { it.label == "知道了" } }
+                wait(25, { "没有结束：${LiveSession.lines.value}" }) { LiveSession.state.value == LiveState.LISTENING }
+                check(state("switch") == switched) { "还是去动了开关：${LiveSession.lines.value}" }
+            }
+        } finally {
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+            LiveSession.stop("测试结束")
         }
     }
 

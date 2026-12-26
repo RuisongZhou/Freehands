@@ -56,6 +56,7 @@ import dev.freehands.check.SelfCheck
 import dev.freehands.control.Granted
 import dev.freehands.control.Hands
 import dev.freehands.control.Outcome
+import dev.freehands.live.Caption
 import dev.freehands.shell.ShellGrant
 import dev.freehands.shell.ShellLink
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        Caption.home(true)
+    }
+
+    override fun onStop() {
+        Caption.home(false)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

@@ -27,6 +27,7 @@ import dev.freehands.action.Parsed
 import dev.freehands.action.Shape
 import dev.freehands.draw.Glow
 import dev.freehands.draw.Ink
+import dev.freehands.live.Caption
 import dev.freehands.live.LiveSession
 import dev.freehands.media.Photos
 import dev.freehands.media.Speech
@@ -342,17 +343,21 @@ object Hands {
         else press(d, node.centerX, node.centerY, 60, shell, access)
     }
 
-    private fun doubleTap(d: Int, x: Float, y: Float, shell: Helper?, access: Hand?): Outcome {
-        if (shell == null) return Outcome(access!!.service.doubleTap(d, x, y, access.alive), "无障碍手势")
+    /** Freehands' own bar must not take a touch meant for the app under it. Only where a finger comes down counts. */
+    private fun clear(d: Int, vararg down: Float, touch: () -> Outcome): Outcome =
+        if (d == Display.DEFAULT_DISPLAY) Caption.aside(down, touch) else touch()
+
+    private fun doubleTap(d: Int, x: Float, y: Float, shell: Helper?, access: Hand?): Outcome = clear(d, x, y) {
+        if (shell == null) return@clear Outcome(access!!.service.doubleTap(d, x, y, access.alive), "无障碍手势")
         val first = shell.service.press(shell.ticket, d, x, y, 40)
         SystemClock.sleep(70)
-        return Outcome(first && shell.service.press(shell.ticket, d, x, y, 40), "系统触控")
+        Outcome(first && shell.service.press(shell.ticket, d, x, y, 40), "系统触控")
     }
 
-    private fun drag(d: Int, a: Action.Drag, shell: Helper?, access: Hand?): Outcome {
+    private fun drag(d: Int, a: Action.Drag, shell: Helper?, access: Hand?): Outcome = clear(d, a.x1.toFloat(), a.y1.toFloat()) {
         val line = floatArrayOf(a.x1.toFloat(), a.y1.toFloat(), a.x2.toFloat(), a.y2.toFloat())
-        if (shell != null) return Outcome(shell.service.drag(shell.ticket, d, line[0], line[1], line[2], line[3], a.ms), "系统触控")
-        return Outcome(access!!.service.drag(d, line, a.ms, access.alive), "无障碍手势")
+        if (shell != null) return@clear Outcome(shell.service.drag(shell.ticket, d, line[0], line[1], line[2], line[3], a.ms), "系统触控")
+        Outcome(access!!.service.drag(d, line, a.ms, access.alive), "无障碍手势")
     }
 
     private fun waitFor(a: Action.WaitFor, d: Int, access: Hand?): Outcome {
@@ -413,16 +418,16 @@ object Hands {
         )
     }
 
-    private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?): Outcome {
-        if (shell != null) return Outcome(shell.service.press(shell.ticket, d, x.toFloat(), y.toFloat(), ms), "系统触控")
+    private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?): Outcome = clear(d, x.toFloat(), y.toFloat()) {
+        if (shell != null) return@clear Outcome(shell.service.press(shell.ticket, d, x.toFloat(), y.toFloat(), ms), "系统触控")
         val p = floatArrayOf(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat())
-        return Outcome(access!!.service.gesture(d, ms, access.alive, p), "无障碍手势")
+        Outcome(access!!.service.gesture(d, ms, access.alive, p), "无障碍手势")
     }
 
-    private fun swipe(d: Int, s: Action.Swipe, shell: Helper?, access: Hand?): Outcome {
+    private fun swipe(d: Int, s: Action.Swipe, shell: Helper?, access: Hand?): Outcome = clear(d, s.x1.toFloat(), s.y1.toFloat()) {
         val line = floatArrayOf(s.x1.toFloat(), s.y1.toFloat(), s.x2.toFloat(), s.y2.toFloat())
-        if (shell != null) return Outcome(shell.service.swipe(shell.ticket, d, line[0], line[1], line[2], line[3], s.ms), "系统触控")
-        return Outcome(access!!.service.gesture(d, s.ms, access.alive, line), "无障碍手势")
+        if (shell != null) return@clear Outcome(shell.service.swipe(shell.ticket, d, line[0], line[1], line[2], line[3], s.ms), "系统触控")
+        Outcome(access!!.service.gesture(d, s.ms, access.alive, line), "无障碍手势")
     }
 
     /**

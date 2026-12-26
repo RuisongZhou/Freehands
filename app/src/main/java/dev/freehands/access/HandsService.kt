@@ -7,12 +7,14 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
 import dev.freehands.control.Hands
+import dev.freehands.live.Caption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.CountDownLatch
@@ -64,7 +66,13 @@ class HandsService : AccessibilityService() {
         return windowsOnAllDisplays[displayId].orEmpty().sortedByDescending { it.layer }
     }
 
-    private fun roots(displayId: Int): List<AccessibilityNodeInfo> = windows(displayId).mapNotNull { it.root }
+    /** Without Freehands' own bar: the user's words on it would match the very button they name. */
+    private fun roots(displayId: Int): List<AccessibilityNodeInfo> = shown(displayId).mapNotNull { it.root }
+
+    private fun shown(displayId: Int) = windows(displayId).filter { it.root?.contentDescription != Caption.NAME }
+
+    /** A window whose root is described like this takes touches on the main screen. */
+    fun sees(name: String) = windows(Display.DEFAULT_DISPLAY).any { it.root?.contentDescription == name }
 
     fun nodes(displayId: Int): List<Node> {
         val out = ArrayList<Node>()
@@ -85,7 +93,7 @@ class HandsService : AccessibilityService() {
             val inPage = web || info.className?.endsWith("WebView") == true
             for (i in 0 until info.childCount) info.getChild(i)?.let { walk(it, depth + 1, typing, inPage) }
         }
-        windows(displayId).forEach { window -> window.root?.let { walk(it, 0, window.isFocused, false) } }
+        shown(displayId).forEach { window -> window.root?.let { walk(it, 0, window.isFocused, false) } }
         return out
     }
 

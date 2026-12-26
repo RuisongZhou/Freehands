@@ -42,6 +42,7 @@ class LiveSession private constructor(private val context: Context, private val 
     private var activeTurn = -1
     private val calls = ArrayList<JSONObject>()
     private var steps = 0
+    private var requests = 0
     private var nudges = 0
     @Volatile private var failed: String? = null
     @Volatile private var refused = false
@@ -54,6 +55,9 @@ class LiveSession private constructor(private val context: Context, private val 
     private var waiting: String? = null  // typed while there was no connection
     private var usedAt = SystemClock.uptimeMillis()
     @Volatile private var over = false
+    @Volatile private var holding = false
+    private var talking = false
+    private var voiced = false  // the present turn was spoken, not typed
 
     // ------------------------------------------------------------ connection
 
@@ -66,7 +70,7 @@ class LiveSession private constructor(private val context: Context, private val 
         val problem = runCatching {
             next = Peer(context, { samples, rate, echo -> ear.hear(samples, rate, echo) }, { loop.post { on(it) } }, { why -> loop.post { if (next === peer) dropped(why) } })
             peer = next
-            peer!!.muted = !microphone.value
+            peer!!.muted = holding || !microphone.value
             peer!!.connect(key)
         }.getOrElse { "连不上：${it.message ?: it.javaClass.simpleName}" }
         if (problem != null) {
@@ -107,6 +111,7 @@ class LiveSession private constructor(private val context: Context, private val 
         closePeer()
         hands.shutdown()
         state.value = LiveState.OFF
+        hearing.value = false
         note(why)
         current = null
         onEnd?.invoke()
@@ -116,22 +121,48 @@ class LiveSession private constructor(private val context: Context, private val 
     // ----------------------------------------------------------------- turns
 
     private fun userStarts() {
-        if (!ready) return
+        if (!ready || holding) return
+        talking = true
+        hearing.value = true
         cutIn()
         feed?.on = true
         state.value = LiveState.LISTENING
     }
 
     private fun userEnds() {
-        if (!ready) return
+        if (!talking) return
+        talking = false
+        hearing.value = false
+        if (!ready || holding) return
+        voiced = true
+        heard.value = null
         begin(null)
     }
 
-    private fun typed(text: String) {
+    private fun typed(text: String, misheard: Boolean = false) {
         note("你：$text")
-        if (!ready) { waiting = text; return }
+        heard.value = text
+        val words = if (misheard) "刚才那句话听错了，已经作废。我真正说的是：$text" else text
         cutIn()
-        look { begin(text) }
+        voiced = false
+        if (!ready) { waiting = words; return }
+        look { begin(words) }
+    }
+
+    /** The user is correcting the last sentence: nothing of it goes on, and nothing is heard meanwhile. */
+    private fun held() {
+        talking = false
+        hearing.value = false
+        cutIn()
+        if (ready) rest()
+    }
+
+    private fun released(text: String?) {
+        holding = false
+        ear.reset()
+        peer?.muted = !microphone.value
+        usedAt = SystemClock.uptimeMillis()
+        if (text != null) typed(text, misheard = voiced && text != heard.value)
     }
 
     private fun begin(text: String?) {
@@ -186,9 +217,9 @@ class LiveSession private constructor(private val context: Context, private val 
         peer.send(Qwen.respond())
         lastSaid = ""
         asked += turn
-        val mine = turn
-        val step = steps
-        loop.postDelayed({ if (mine == turn && step == steps && asked.isNotEmpty() && ready) dropped("模型没有回应") }, 20_000)
+        // Its own number: a turn and a step can come again, on a new connection within these twenty seconds.
+        val mine = ++requests
+        loop.postDelayed({ if (mine == requests && asked.isNotEmpty() && ready) dropped("模型没有回应") }, 20_000)
     }
 
     /** The user speaks, types or stops: what was going on is void, the connection stays. */
@@ -219,7 +250,8 @@ class LiveSession private constructor(private val context: Context, private val 
                 waiting?.let { text -> waiting = null; look { begin(text) } }
             }
             "conversation.item.input_audio_transcription.completed" ->
-                event.optString("transcript").trim().takeIf { it.isNotEmpty() }?.let { note("你：$it") }
+                event.optString("transcript").trim().takeIf { it.isNotEmpty() }?.let { if (voiced) { note("你：$it"); heard.value = it } }
+                    ?: run { if (voiced && heard.value == null) heard.value = "" }  // it was only noise
             "input_audio_buffer.committed" -> committed?.invoke()
             "response.created" -> {
                 val mine = asked.removeFirstOrNull() ?: turn
@@ -405,6 +437,12 @@ class LiveSession private constructor(private val context: Context, private val 
         @Volatile private var current: LiveSession? = null
         val state = MutableStateFlow(LiveState.OFF)
         val microphone = MutableStateFlow(false)
+
+        /** The user's last sentence; null while it is being recognised. */
+        val heard = MutableStateFlow<String?>("")
+
+        /** Someone is talking right now. */
+        val hearing = MutableStateFlow(false)
         /** CNY since the app started. */
         val spent = MutableStateFlow(0.0)
         private val said = MutableStateFlow<List<String>>(emptyList())
@@ -417,6 +455,7 @@ class LiveSession private constructor(private val context: Context, private val 
         fun start(context: Context, speak: Boolean = true) {
             if (current != null) return
             said.value = emptyList()
+            heard.value = ""
             current = LiveSession(context.applicationContext, speak).also { it.loop.post(it::open) }
         }
 
@@ -435,9 +474,25 @@ class LiveSession private constructor(private val context: Context, private val 
             session.loop.post { session.typed(text) }
         }
 
+        /** Stops the work at once and waits for [release]: the user has opened the last sentence to correct it. */
+        fun hold() {
+            val session = current ?: return
+            session.holding = true
+            session.turn++
+            session.peer?.muted = true
+            Hands.interrupt()
+            session.loop.post { session.held() }
+        }
+
+        /** With the corrected sentence, or null to leave it stopped. */
+        fun release(text: String?) {
+            val session = current ?: return
+            session.loop.post { session.released(text) }
+        }
+
         fun listen(on: Boolean) {
             microphone.value = on
-            current?.peer?.muted = !on
+            current?.let { it.peer?.muted = it.holding || !on }
         }
 
         /** For tests: 10 ms blocks of 16-bit sound instead of the microphone. */

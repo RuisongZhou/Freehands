@@ -13,6 +13,7 @@ import dev.freehands.adb.AdbLink
 import dev.freehands.control.Hands
 import dev.freehands.control.StatusService
 import dev.freehands.draw.Glow
+import dev.freehands.live.Caption
 import dev.freehands.live.LiveSession
 import dev.freehands.live.LiveState
 import dev.freehands.shell.ShellLink
@@ -31,6 +32,7 @@ class App : Application() {
         super.onCreate()
         Hands.init(this)
         scope.launch { lightLiveWork() }
+        Caption.watch(this, scope)
         scope.launch {
             // Show the notification with its Stop button for as long as the helper is on.
             ShellLink.service.collect { if (it != null) StatusService.start(this@App) else StatusService.stop(this@App) }
