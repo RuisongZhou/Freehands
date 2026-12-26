@@ -43,7 +43,7 @@
 | `web read` | 读出正文和带编号的控件 |
 | `web click #N\|"文字"` | 点击 |
 | `web type #N\|"名称" "文字"` | 填写输入框、下拉选项 |
-| `web submit` | 提交表单，搜索以外的先询问 |
+| `web submit` | 提交表单，搜索以外的先提示 3 秒，可以取消 |
 | `web scroll up\|down`、`web back\|forward\|reload` | 滚动、后退、前进、刷新 |
 | `web wait "文字" [毫秒]` | 等网页里出现文字 |
 | `web play\|pause`、`web seek 秒` | 控制网页视频 |

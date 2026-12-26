@@ -2,6 +2,7 @@ package dev.freehands
 
 import dev.freehands.access.Node
 import dev.freehands.access.Nodes
+import dev.freehands.action.Relative
 import dev.freehands.control.Apps
 import dev.freehands.safety.SafetyRules
 import org.junit.Assert.assertEquals
@@ -24,28 +25,120 @@ class TargetTest {
         assertEquals(Nodes.Match.None, Nodes.find(listOf(button("首页")), "购物车"))
     }
 
+    /** Boxes in boxes, all "pressable", as some apps draw a page: number of a thing is its place in the reading. */
+    private class Page {
+        val nodes = ArrayList<Node>()
+        fun add(label: String, x: Int, y: Int, w: Int, h: Int, press: Boolean = label.isEmpty(), window: Int = 0, inside: () -> Unit = {}) {
+            val at = nodes.size
+            nodes += Node(label, "View", x, y, x + w, y + h, clickable = press, window = window, at = at)
+            inside()
+            nodes[at] = nodes[at].copy(end = nodes.size - 1)
+        }
+        fun boxed(label: String, x: Int, y: Int, w: Int, h: Int, times: Int) {
+            if (times == 0) add(label, x + w / 4, y + h / 4, w / 2, h / 2) else add("", x, y, w, h) { boxed(label, x, y, w, h, times - 1) }
+        }
+    }
+
+    private fun mapPage() = Page().apply {
+        add("", 0, 0, 1200, 2600) {
+            add("", 0, 1650, 1200, 2)  // a line
+            for (i in 0 until 12) boxed("推荐 $i", 40 + i % 3 * 380, 1700 + i / 3 * 200, 360, 190, 9)
+            for (i in 0 until 4) add("", 40 + i * 280, 1300, 270, 270) { add("", 41 + i * 280, 1301, 268, 268) }  // pictures without a name
+            add("", 40, 2430, 1100, 150) { boxed("导航", 620, 2460, 240, 120, 3); boxed("路线", 880, 2460, 240, 120, 3) }
+        }
+    }.nodes
+
+    @Test fun boxesAroundBoxesAreNotListed() {
+        val list = Nodes.listed(mapPage())
+        assertEquals(12 + 4 + 2, list.size)
+        assertEquals(listOf("导航", "路线"), list.takeLast(2).map { it.label })
+        assertTrue("words in a pressable box can be pressed", list.all { it.clickable })
+        assertTrue(Nodes.describe(list, 1200, 2600).let { "\"路线\"" in it && "没有列出" !in it })
+    }
+
+    @Test fun aLabelAndTheSameLabelInsideItAreListedOnce() {
+        val page = Page().apply { add("我的位置", 0, 0, 100, 100, press = true) { add("我的位置", 0, 0, 100, 100) } }.nodes
+        assertEquals(listOf(page[0]), Nodes.listed(page))
+        assertEquals("two of the same name stay two", 2, Nodes.listed(listOf(button("加"), button("加", y = 100))).size)
+        assertEquals("empty fields keep their place", 1, Nodes.listed(listOf(Node("", "EditText", 0, 0, 90, 30, editable = true))).size)
+    }
+
+    @Test fun aLongListLosesPlainTextFirst() {
+        val list = List(200) { Node("说明文字第 $it 段", "TextView", 0, it, 50, it + 40) } + button("提交", y = 900)
+        val text = Nodes.describe(list, 1000, 1000, limit = 1000)
+        assertTrue(text, "#201 可点 \"提交\"" in text && "没有列出" in text && text.length < 1100)
+    }
+
+    @Test fun placesFromTheModelAreParts() {
+        assertEquals("tap 202 1356", Relative.toPixels("tap 169 508", 1200, 2670))
+        assertEquals("swipe 600 2136 600 534 300", Relative.toPixels("swipe 500 800 500 200 300", 1200, 2670))
+        assertEquals("scroll down 600 1335", Relative.toPixels("scroll down 500 500", 1200, 2670))
+        assertEquals("the last pixel, not one past it", "tap 1199 2669", Relative.toPixels("tap 1000 1000", 1200, 2670))
+        for (line in listOf("tap #17", "tap \"12 30\"", "type #3 \"5 5\"", "scroll down", "press back", "wait 500")) assertEquals(line, Relative.toPixels(line, 1200, 2670))
+        assertNull(Relative.toPixels("tap 600 1335", 1200, 2670))
+        assertTrue("(500,250)" in Nodes.describe(listOf(button("好", 550, 480, 100, 40)), 1200, 2000))
+    }
+
+    @Test fun whatAStepChangedIsPutInWords() {
+        fun page(vararg labels: String) = labels.map { button(it) }
+        val album = page("照片", "相册", "照片 1", "照片 2", "照片 3")
+        assertEquals("不见了：照片 3", Nodes.change(album, album.dropLast(1)))
+        assertEquals("控件没有变化", Nodes.change(album, album.map { it.copy(left = 5) }))
+        assertEquals("换了一页", Nodes.change(album, page("登录", "密码")))
+        assertEquals("不见了：退出按钮；新出现：退出导航、取消", Nodes.change(page("海边路", "148", "退出按钮"), page("海边路", "148", "退出导航", "取消")))
+        val off = button("蓝牙").copy(on = false)
+        assertEquals("蓝牙：关→开", Nodes.change(listOf(off), listOf(off.copy(on = true))))
+    }
+
+    @Test fun aFingerGoesWhereNothingLiesOver() {
+        val page = Page().apply {
+            add("商品", 0, 0, 400, 100, press = true)
+            add("去支付", 150, 0, 100, 100, press = true)
+            add("盖住的", 0, 200, 100, 100, press = true)
+            add("", 0, 150, 1000, 300)
+        }.nodes
+        assertEquals("beside the button that lies over its middle", 100 to 50, Nodes.spot(page, page[0], 1000, 1000))
+        assertNull(Nodes.spot(page, page[2], 1000, 1000))
+        assertNull("off the screen", Nodes.spot(page, page[0].copy(left = -400, right = -10), 1000, 1000))
+    }
+
+    @Test fun aWindowOnTopTakesTheFinger() {
+        val page = Page().apply { add("", 0, 500, 1000, 500, press = false); add("发布", 0, 600, 100, 50, press = true, window = 1); add("发布", 0, 100, 100, 50, press = true, window = 1) }.nodes
+        assertNull(Nodes.spot(page, page[1], 1000, 1000))
+        assertEquals("the one in the open is meant", Nodes.Match.One(page[2]), Nodes.find(page, "发布"))
+    }
+
+    @Test fun insideItselfNothingLiesOver() {
+        val page = mapPage()
+        val route = page.last { it.label == "路线" }
+        assertEquals(route.centerX to route.centerY, Nodes.spot(page, route, 1200, 2600))
+        // A row is pressed beside the button it has in the middle, not on it.
+        val row = Page().apply { add("订单", 0, 0, 400, 100, press = true) { add("删除", 150, 0, 100, 100, press = true) } }.nodes
+        assertEquals(100 to 50, Nodes.spot(row, row[0], 1000, 1000))
+    }
+
     @Test fun aButtonAndItsOwnTextAreOneTarget() {
         val text = Node("确定", "TextView", 10, 10, 60, 30)
         val found = Nodes.find(listOf(text, button("确定")), "确定") as Nodes.Match.One
         assertEquals("Button", found.node.role)
     }
 
-    @Test fun moneySendingAndDeletingAsk() {
+    @Test fun moneySendingAndDeletingAreAnnounced() {
         listOf(
             "去结算", "提交订单", "立即支付", "确认下单", "免密支付", "Pay now", "Place order", "发送", "删除聊天", "卸载",
-            "始终允许", "安装", "登录", "Sign in",
-        ).forEach { assertNotNull(it, SafetyRules.reasonToAsk(listOf(button(it)))) }
+            "安装", "Install",
+        ).forEach { assertNotNull(it, SafetyRules.reason(listOf(button(it)))) }
     }
 
-    @Test fun ordinaryButtonsDoNotAsk() {
-        listOf("加入购物车", "选好了", "返回", "搜索", "下一页", "Add to cart", "Display", "Payload", "Settings")
-            .forEach { assertNull(it, SafetyRules.reasonToAsk(listOf(button(it)))) }
+    @Test fun everythingElseIsDoneAtOnce() {
+        listOf("仅在使用中允许", "同意并继续", "登录", "Sign in", "加入购物车", "选好了", "返回", "搜索", "下一页", "Add to cart", "Display", "Payload", "Settings")
+            .forEach { assertNull(it, SafetyRules.reason(listOf(button(it)))) }
     }
 
     @Test fun textOnAButtonIsReadToo() {
         val under = listOf(Node("", "ImageView", 0, 0, 20, 20), Node("¥38 去支付", "TextView", 0, 0, 90, 30), button("", w = 200))
-        assertNotNull(SafetyRules.reasonToAsk(under))
-        assertNull(SafetyRules.reasonToAsk(listOf(Node("支付密码", "EditText", 0, 0, 90, 30, clickable = true, editable = true))))
+        assertNotNull(SafetyRules.reason(under))
+        assertNull(SafetyRules.reason(listOf(Node("支付密码", "EditText", 0, 0, 90, 30, clickable = true, editable = true))))
     }
 
     @Test fun appsByPackageThenNameThenPart() {

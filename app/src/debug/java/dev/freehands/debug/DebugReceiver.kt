@@ -9,6 +9,8 @@ import android.util.Log
 import dev.freehands.adb.AdbLink
 import dev.freehands.check.SelfCheck
 import dev.freehands.control.Hands
+import dev.freehands.live.LiveSession
+import dev.freehands.live.LiveState
 import dev.freehands.shell.ShellGrant
 import dev.freehands.shell.ShellLink
 import java.io.File
@@ -76,6 +78,45 @@ class DebugReceiver : BroadcastReceiver() {
                 if (file.exists()) dev.freehands.live.LiveKey.save(app, file.readText())
                 file.delete()
                 Log.i(TAG, "LIVE_KEY ${dev.freehands.live.LiveKey.has(app)}")
+            }
+            // What the main screen reads as, to files/nodes.txt: a screen's text does not belong in the log.
+            "dev.freehands.debug.NODES" -> thread {
+                val t = android.os.SystemClock.uptimeMillis()
+                val list = Hands.elements(0).orEmpty()
+                val text = list.withIndex().joinToString("\n") { (i, n) -> "#${i + 1} ${n.role} w=${n.window} click=${n.clickable} edit=${n.editable} on=${n.on} web=${n.web} [${n.left},${n.top},${n.right},${n.bottom}] ${n.packageName} | ${n.label.take(60)}" }
+                File(app.filesDir, "nodes.txt").writeText("${android.os.SystemClock.uptimeMillis() - t} ms, ${list.size}\n$text")
+                Log.i(TAG, "NODES ${list.size}")
+            }
+            // Requests to the real model about whatever is in front, as if typed, with | between them. It costs money. The talk goes to files/live.txt.
+            "dev.freehands.debug.ASK" -> thread {
+                val out = File(app.filesDir, "live.txt").apply { delete() }
+                fun until(seconds: Int, test: () -> Boolean): Boolean {
+                    val end = android.os.SystemClock.uptimeMillis() + seconds * 1000
+                    while (!test()) { if (android.os.SystemClock.uptimeMillis() > end) return false; Thread.sleep(100) }
+                    return true
+                }
+                if (LiveSession.state.value == LiveState.OFF) dev.freehands.live.LiveService.start(app)
+                until(20) { LiveSession.state.value == LiveState.LISTENING }
+                Hands.run("press home")
+                for (text in intent.getStringExtra("text")!!.split('|')) {
+                    val start = android.os.SystemClock.uptimeMillis()
+                    val from = LiveSession.lines.value.size  // 60 are kept, enough for a few requests
+                    var told = from
+                    LiveSession.send(text)
+                    until(5) { LiveSession.state.value == LiveState.WORKING }
+                    val done = until(intent.getIntExtra("seconds", 120)) {
+                        val now = LiveSession.lines.value
+                        for (line in now.drop(told)) out.appendText("${(android.os.SystemClock.uptimeMillis() - start) / 100 / 10.0}s $line\n")
+                        told = now.size
+                        LiveSession.state.value != LiveState.WORKING
+                    }
+                    for (line in LiveSession.lines.value.drop(told)) out.appendText("${(android.os.SystemClock.uptimeMillis() - start) / 100 / 10.0}s $line\n")
+                    out.appendText("-- ${if (done) "结束" else "超时"} ${LiveSession.state.value} ¥${LiveSession.spent.value}\n")
+                    Thread.sleep(1500)
+                }
+                out.appendText("DONE\n")
+                LiveSession.stop("测试结束")
+                Log.i(TAG, "ASK done")
             }
             "dev.freehands.debug.LINE" -> thread {
                 Log.i(TAG, "LINE ${Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0))} tier=${Hands.tier}")

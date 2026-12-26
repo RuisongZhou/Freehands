@@ -67,7 +67,7 @@ object Web {
             WebCommand.SUBMIT -> {
                 val form = ask(page, "form")
                 form.problem()?.let { return it }
-                if (!confirmed && !form.optBoolean("search")) return Outcome(false, VIA, "需要你确认", ask = "提交网页表单")
+                if (!confirmed && !form.optBoolean("search")) return Outcome(false, VIA, "要先提示你", ask = "提交网页表单")
                 ask(page, "submit").let { it.problem() ?: settled(page, alive, it.optBoolean("leaves")) }
             }
             WebCommand.SCROLL -> ask(page, "scroll", args(a)).let {
@@ -112,11 +112,11 @@ object Web {
     private fun args(a: Action.Web) = JSONObject().put("target", a.target ?: "").put("n", a.n ?: 0).put("value", a.value)
     private fun look(page: WebActivity, a: Action.Web) = ask(page, "look", args(a))
 
-    /** The same words that make a button ask in an app make it ask on a page. */
+    /** The same words that announce a button in an app announce it on a page. */
     private fun question(at: JSONObject, confirmed: Boolean): Outcome? {
         if (confirmed || at.optString("role") == "field") return null
-        val why = SafetyRules.reasonToAsk(listOf(Node(at.optString("name"), at.optString("role"), 0, 0, 1, 1, clickable = true)))
-        return why?.let { Outcome(false, VIA, "需要你确认", ask = it) }
+        val why = SafetyRules.reason(listOf(Node(at.optString("name"), at.optString("role"), 0, 0, 1, 1, clickable = true)))
+        return why?.let { Outcome(false, VIA, "要先提示你", ask = it) }
     }
 
     /** A click may or may not lead to another page. */

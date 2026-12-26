@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilledTonalButton
@@ -228,30 +227,16 @@ private fun TryCard() {
     val scope = rememberCoroutineScope()
     var line by remember { mutableStateOf("open \"设置\"") }
     var result by remember { mutableStateOf<Outcome?>(null) }
-    var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
     val stopped by Hands.lastStop.collectAsState()
-    fun go(text: String, confirmed: Boolean) = scope.launch {
-        val outcome = withContext(Dispatchers.IO) { Hands.run(text, confirmed = confirmed) }
-        result = outcome
-        pending = outcome.ask?.let { text to it }
-    }
     Section("试一条命令", "例如 open \"设置\"、tap \"网络\"、scroll down、type \"你好\"、press back") {
         OutlinedTextField(line, { line = it }, Modifier.fillMaxWidth(), singleLine = true)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button({ go(line, false) }) { Text("执行") }
+            // Written by the user, so nothing to announce.
+            Button({ scope.launch { result = withContext(Dispatchers.IO) { Hands.run(line, confirmed = true) } } }) { Text("执行") }
             OutlinedButton({ Hands.stop("应用里的停止按钮") }) { Text("停止") }
         }
         result?.let { Text(if (it.ok) "完成（${it.via}）${it.detail}" else "没有执行：${it.detail}") }
         stopped?.let { Text("上次停止：$it", style = MaterialTheme.typography.bodySmall) }
     }
     Spacer(Modifier.height(24.dp))
-    pending?.let { (text, why) ->
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text("要继续吗？") },
-            text = { Text("$why\n\n$text") },
-            confirmButton = { TextButton({ pending = null; go(text, true) }) { Text("执行") } },
-            dismissButton = { TextButton({ pending = null }) { Text("取消") } },
-        )
-    }
 }

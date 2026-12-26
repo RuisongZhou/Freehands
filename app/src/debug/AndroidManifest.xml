@@ -10,6 +10,8 @@
                 <action android:name="dev.freehands.debug.ATOMS" />
                 <action android:name="dev.freehands.debug.GRANT" />
                 <action android:name="dev.freehands.debug.LINE" />
+                <action android:name="dev.freehands.debug.NODES" />
+                <action android:name="dev.freehands.debug.ASK" />
                 <action android:name="dev.freehands.debug.LIVE_KEY" />
                 <action android:name="dev.freehands.debug.ADB_OFF" />
                 <action android:name="dev.freehands.debug.DEMO" />

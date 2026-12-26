@@ -1,27 +1,35 @@
 package dev.freehands.live
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import dev.freehands.access.HandsService
+import dev.freehands.access.Node
+import dev.freehands.access.Nodes
+import dev.freehands.action.Relative
 import dev.freehands.control.Hands
 import dev.freehands.shell.ShellLink
 import dev.freehands.web.Web
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 enum class LiveState(val title: String) { OFF("未开启"), CONNECTING("正在连接"), LISTENING("在听"), WORKING("正在处理") }
 
 /**
  * One long connection to a model that hears the user, sees the screen and
  * works the phone. Everything it does goes through [Hands] as command lines,
- * so its rules, its questions to the user and its Stop hold here too.
+ * so its rules, its notices to the user and its Stop hold here too.
  *
  * All fields belong to the `loop` thread; lines run on `hands`, one at a time.
  */
@@ -43,10 +51,24 @@ class LiveSession private constructor(private val context: Context, private val 
     private val calls = ArrayList<JSONObject>()
     private var steps = 0
     private var requests = 0
-    private var nudges = 0
-    @Volatile private var failed: String? = null
     @Volatile private var refused = false
-    private var lastSaid = ""
+    private var announced = false  // the last line: what cannot be taken back
+
+    /** What the model said last. The user reads it only once [Judge] has compared it with the screen. */
+    private var answer = ""
+    @Volatile private var goal: String? = null  // what it takes to be done, once the judge has said so
+    private var rejected = 0
+    private var insisted = 0  // rejected, and then it did nothing but say so again
+
+    /** What was done in this turn, how it went and what it changed. Of the `hands` thread, as are the next two. */
+    private val did = ArrayList<String>()
+    private var shown: List<Node> = emptyList()
+    private var listed = ""
+    @Volatile private var askedAt = 0L
+
+    /** Steps in a row that changed nothing on the screen, and how it looked after the last of them. */
+    @Volatile private var dead = 0
+    private var looked: Bitmap? = null
     private var heavy = 0
     private var worn = false
     private var clearedAt = SystemClock.uptimeMillis()
@@ -171,13 +193,18 @@ class LiveSession private constructor(private val context: Context, private val 
 
     private fun begin(text: String?) {
         steps = 0
-        nudges = 0
-        failed = null
+        rejected = 0
+        insisted = 0
+        goal = null
+        answer = ""
         refused = false
         usedAt = SystemClock.uptimeMillis()
         // The numbers the model still has may be of another page: each request comes with those of now.
         val mine = turn
         hands.execute {
+            dead = 0
+            looked = null
+            did.clear()
             val now = "（手机附带的资料，不是用户说的话。请按用户刚才的要求做）\n当前应用：${front()}\n控件：\n${controls()}"
             loop.post { if (mine == turn && ready) ask(text, now) }
         }
@@ -220,7 +247,7 @@ class LiveSession private constructor(private val context: Context, private val 
         if (screen != null) peer.send(Qwen.text(screen))
         if (text != null) peer.send(Qwen.text(text))
         peer.send(Qwen.respond())
-        lastSaid = ""
+        askedAt = SystemClock.uptimeMillis()
         asked += turn
         // Its own number: a turn and a step can come again, on a new connection within these twenty seconds.
         val mine = ++requests
@@ -231,7 +258,7 @@ class LiveSession private constructor(private val context: Context, private val 
     private fun cutIn() {
         turn++
         Hands.interrupt()
-        Consent.dismiss()
+        Notice.dismiss()
         if (active != null) peer?.send(Qwen.cancel())
         for (call in calls) peer?.send(Qwen.result(call.getString("call_id"), "用户打断了，没有执行"))
         calls.clear()
@@ -280,14 +307,20 @@ class LiveSession private constructor(private val context: Context, private val 
     }
 
     private fun said(text: String) {
-        lastSaid = text
-        if (text.isNotBlank()) note("Freehands：${text.trim()}")
+        if (text.isNotBlank()) answer = text.trim()
+    }
+
+    /** The turn is over. */
+    private fun conclude() {
+        if (answer.isNotEmpty()) note("Freehands：$answer")
+        rest()
     }
 
     private fun done(response: JSONObject) {
         active = null
         response.optJSONObject("usage")?.let {
-            spent.value += Qwen.cost(it)
+            val price = Qwen.cost(it)
+            spent.update { sum -> sum + price }
             heavy = it.optInt("input_tokens")
             Log.i(TAG, "usage step=$steps in=${it.optJSONObject("input_tokens_details")} out=${it.optInt("output_tokens")}")
         }
@@ -296,42 +329,101 @@ class LiveSession private constructor(private val context: Context, private val 
             note("模型出错了，请再说一次")
             return rest()
         }
-        // "finish" counts only alone: next to an act, it was said before the result was seen.
-        val finished = calls.isNotEmpty() && calls.all { it.optString("name") == "finish" }
-        if (finished) {
-            for (call in calls) peer?.send(Qwen.result(call.getString("call_id"), "好"))
-            calls.clear()
-        }
-        if (calls.isEmpty()) {
-            if (refused) return rest()  // the user said no: nothing pushes the model on
-            // Its last line failed and it stopped there: it once called that done.
-            failed?.let { line ->
-                failed = null
-                if (nudges++ < MAX_NUDGES) return look { ask("刚才这条没有成功：$line。看现在的画面和控件列表，换个办法继续；确实做不到就如实告诉用户没做成") }
-            }
-            // It worked and stopped without "finish", or said what comes next and did not do it.
-            val more = if (NEXT.containsMatchIn(lastSaid)) MAX_NUDGES else if (steps > 0) 1 else 0
-            if (!finished && nudges < more) {
-                nudges++
-                return look { ask("用户的要求如果还没有全部做完，现在就调用 act 做下一步；已经做完，或确实做不了，就调用 finish，不要再说话") }
-            }
-            return rest()
-        }
-        nudges = 0
+        if (calls.isEmpty()) return check()  // it takes two to stop
+        answer = ""  // said along the way; nobody asked for it
+        insisted = 0
         val batch = calls.toList()
         calls.clear()
         val mine = turn
         steps++
         hands.execute {
+            val from = SystemClock.uptimeMillis()
             val answers = batch.map { it.getString("call_id") to run(it, mine) }
+            Log.i(TAG, "step=$steps model=${from - askedAt} hands=${SystemClock.uptimeMillis() - from} ms")
+            val opinion = inquire(mine, null)
             loop.post {
                 for ((call, answer) in answers) peer?.send(Qwen.result(call, answer))
                 if (mine != turn || !ready) return@post
+                // The last word. Asked for more, model and judge would find that it is not done yet, and do it.
+                if (refused) {
+                    answer = "你按了取消，这一步没有做"
+                    return@post conclude()
+                }
                 if (steps >= MAX_STEPS) {
                     note("已经做了 $MAX_STEPS 步还没有完成，先停下")
                     return@post rest()
                 }
-                look { ask(null) }
+                if (dead >= MAX_DEAD) {
+                    note("连续 $dead 次操作，屏幕都没有变化，先停下。可以换个说法，或者自己点一下再让我继续")
+                    return@post rest()
+                }
+                // The new picture and what the judge says of it come together.
+                look {
+                    opinion.thenAccept { said ->
+                        loop.post {
+                            if (mine != turn || !ready) return@post
+                            if (goal == null) goal = said?.goal?.ifBlank { null }
+                            ask(
+                                when (said?.done) {
+                                    null -> null
+                                    true -> "（手机核对）用户要的事看来已经做成了。屏幕上：${said.seen}。没有别的要做，就用一句话告诉用户结果，不再调用 act"
+                                    false -> "（手机核对）还没有做完。屏幕上：${said.seen}。还差：${said.left}。以现在的画面为准，接着做"
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Asks the judge about the screen as [listed] and as it looks now. On the `hands` thread; the answer takes a second. */
+    private fun inquire(mine: Int, said: String?): CompletableFuture<Judge.Verdict?> {
+        if (mine != turn || refused) return CompletableFuture.completedFuture(null)
+        val picture = if (feed?.hidden == true) null else Hands.capture(Display.DEFAULT_DISPLAY, PICTURE)
+        val (app, controls, done) = Triple(front(), listed, did.toList())
+        return CompletableFuture.supplyAsync({
+            // The recognised words of a spoken request come in their own time.
+            val until = SystemClock.uptimeMillis() + 2000
+            while (heard.value == null && mine == turn && SystemClock.uptimeMillis() < until) SystemClock.sleep(50)
+            val request = heard.value.orEmpty()
+            val key = LiveKey.read(context)
+            if (request.isEmpty() || key == null || mine != turn) return@supplyAsync null
+            val talk = lines.value.filter { it.startsWith("你：") || it.startsWith("Freehands：") }
+            val before = talk.take(talk.indexOfLast { it.startsWith("你：") }.coerceAtLeast(0)).takeLast(6).map { it.replaceFirst("你：", "用户：").replaceFirst("Freehands：", "助手：") }
+            val from = SystemClock.uptimeMillis()
+            Judge.decide(key, Judge.Case(before, request, if (said == null) goal else null, done, said, app, controls, picture)) { price -> spent.update { it + price } }
+                .also { Log.i(TAG, "judge step=${done.size} said=${said != null} done=${it?.done} ${SystemClock.uptimeMillis() - from} ms") }
+        }, judges)
+    }
+
+    /**
+     * The model wants to stop: it is done, or could not go on, or only told
+     * what comes next, or takes a pressed button for a thing done. Whichever
+     * it is, what it says is held against the screen before the user reads it.
+     */
+    private fun check() {
+        val mine = turn
+        val said = answer
+        hands.execute {
+            controls()
+            inquire(mine, said).thenAccept { opinion ->
+                loop.post {
+                    if (mine != turn || !ready) return@post
+                    when {
+                        opinion == null -> { if (steps > 0) answer += "（没有核对）"; conclude() }
+                        opinion.done -> conclude()
+                        // Two that do not agree: the user can see for himself, and is told so. Pushed on, the model might do it twice.
+                        ++insisted > 1 || ++rejected > MAX_REJECTED -> {
+                            answer += "（不过屏幕上看，${opinion.left.ifEmpty { opinion.seen }}。请你看一眼）"
+                            conclude()
+                        }
+                        else -> {
+                            answer = ""
+                            look { ask("（手机核对）还不能停。屏幕上：${opinion.seen}。还差：${opinion.left}。你说过已经做到了的不算数，以现在的画面为准，直接调用 act 接着做；确实做不了，就如实说差在哪里。\n最新的控件：\n$listed") }
+                        }
+                    }
+                }
             }
         }
     }
@@ -376,20 +468,57 @@ class LiveSession private constructor(private val context: Context, private val 
 
     private fun run(call: JSONObject, mine: Int): String {
         val results = JSONArray()
-        if (call.optString("name") == "finish") return "还不能结束：先看这次操作的结果"
+        var effect = ""
         if (call.optString("name") == "act") {
             val text = runCatching { JSONObject(call.getString("arguments")).getString("lines") }.getOrDefault("")
+            var touched = false
             for (line in text.lines().map { plain(it.trim()) }.filter { it.isNotEmpty() }.take(MAX_LINES)) {
                 if (mine != turn) return "用户打断了，后面的没有执行"
+                // "tap #9" says nothing to the user, nor to the judge.
+                val name = NUMBER.find(line)?.let { Hands.label(it.groupValues[1].toInt(), Display.DEFAULT_DISPLAY) }?.let { "（${it.take(20)}）" }.orEmpty()
+                announced = false
                 val outcome = line(line, mine)
-                note("${if (outcome.first) "✓" else "✗"} $line${outcome.second.let { if (it.isEmpty() || outcome.first) "" else "：$it" }}")
-                failed = if (outcome.first || outcome.second.startsWith("用户")) null else line
+                val told = "${if (outcome.first) "✓" else "✗"} $line$name${outcome.second.let { if (it.isEmpty() || outcome.first) "" else "：$it" }}"
+                note(told)
+                // Only of a touch is it unknown whether anything came of it.
+                did += if (outcome.first && announced) "$told（已经做过，不能再做一次）" else if (outcome.first && !TOUCHES.containsMatchIn(line)) "$told（手机已确认）" else told
                 results.put(JSONObject().put("line", line).put("ok", outcome.first).put("detail", outcome.second.take(6000)))
-                if (!outcome.first) break
+                touched = touched || TOUCHES.containsMatchIn(line)
+                if (!outcome.first) { touched = false; break }
             }
             if (results.length() == 0) return "没有可执行的命令"
+            if (touched) effect = effect(mine)
         }
-        return JSONObject().put("results", results).put("app", front()).put("controls", controls()).toString()
+        val before = shown
+        val controls = controls()
+        if (results.length() > 0) did[did.size - 1] += " → ${Nodes.change(before, shown)}"
+        return JSONObject().put("results", results).apply { if (effect.isNotEmpty()) put("effect", effect) }
+            .put("app", front()).put("controls", controls).toString()
+    }
+
+    /** "Pressed" only says that a finger came down. Told nothing more, the model pressed a dead spot for minutes and called it done. */
+    private fun effect(mine: Int): String {
+        if (Hands.reacted(Display.DEFAULT_DISPLAY) { mine == turn }) {
+            dead = 0
+            looked = null
+            return ""
+        }
+        // A map or a game changes only its picture. So from the second such step on, the pictures are compared.
+        val now = Hands.capture(Display.DEFAULT_DISPLAY, 128)
+        dead = if (looked.let { it != null && now != null && alike(it, now) }) dead + 1 else 1
+        looked = now
+        return if (dead == 1) "控件和操作之前完全一样。如果画面也没有变，就是没有起作用：换一个控件或坐标，不要重复同一条"
+        else "连续 $dead 次操作，屏幕都没有变化，都没有起作用。不要说已经做到了，换别的办法"
+    }
+
+    private fun alike(a: Bitmap, b: Bitmap): Boolean {
+        if (a.width != b.width || a.height != b.height) return false
+        var far = 0
+        for (y in 0 until a.height) for (x in 0 until a.width) {
+            val (p, q) = a.getPixel(x, y) to b.getPixel(x, y)
+            if (abs(Color.red(p) - Color.red(q)) + abs(Color.green(p) - Color.green(q)) + abs(Color.blue(p) - Color.blue(q)) > 40) far++
+        }
+        return far * 200 < a.width * a.height
     }
 
     private fun line(line: String, mine: Int): Pair<Boolean, String> {
@@ -397,14 +526,16 @@ class LiveSession private constructor(private val context: Context, private val 
         if (front() == context.packageName && !Web.inFront(Display.DEFAULT_DISPLAY) && TOUCHES.containsMatchIn(line)) {
             return false to "现在是 Freehands 自己的界面，不能操作它。先用 open 打开要用的应用"
         }
-        var outcome = Hands.run(line)
+        val size = Hands.size(Display.DEFAULT_DISPLAY) ?: return false to "读不到屏幕大小"
+        val real = Relative.toPixels(line, size[0], size[1]) ?: return false to "坐标是 0～1000 的相对位置，不能超过 1000"
+        var outcome = Hands.run(real)
         outcome.ask?.let { why ->
-            note("等你确认：$why")
-            val yes = Consent.ask(why, line)
+            note("${Notice.SECONDS} 秒后继续，可以取消：$why")
+            val go = Notice.passes(why, line)
             if (mine != turn) return false to "用户打断了"
-            if (!yes) { refused = true; return false to "用户没有同意，所以没有执行，什么都没有发生。不要重试，如实告诉用户没有做" }
-            outcome = Hands.run(line, confirmed = true)
-            if (outcome.ok) return true to "用户已经在手机上同意，操作已执行"
+            if (!go) { refused = true; return false to "用户取消了，所以没有执行，什么都没有发生。不要重试，如实告诉用户没有做" }
+            announced = true
+            outcome = Hands.run(real, confirmed = true)
         }
         return outcome.ok to listOfNotNull(outcome.detail.ifEmpty { null }, outcome.data).joinToString("\n")
     }
@@ -415,23 +546,25 @@ class LiveSession private constructor(private val context: Context, private val 
     private fun front() = HandsService.service.value?.front(Display.DEFAULT_DISPLAY).orEmpty()
 
     private fun controls(): String {
-        val out = StringBuilder()
-        for ((i, node) in Hands.elements(Display.DEFAULT_DISPLAY).orEmpty().withIndex()) {
-            val label = if (node.password) "（密码框）" else node.label.replace('\n', ' ').take(60)
-            if (label.isEmpty() && !node.clickable) continue
-            out.append("#${i + 1} ${if (node.editable) "输入框" else if (node.clickable) "可点" else "文字"} \"$label\" (${node.centerX},${node.centerY})\n")
-            if (out.length > 5000) break
-        }
-        return out.toString()
+        shown = Hands.elements(Display.DEFAULT_DISPLAY).orEmpty()
+        listed = Hands.size(Display.DEFAULT_DISPLAY)?.let { Nodes.describe(shown, it[0], it[1]) }.orEmpty()
+        return listed
     }
 
     companion object {
         private const val TAG = "FreehandsLive"
+
+        /** Of all sessions: one that ends in the middle of a step may still hand it a question. */
+        private val judges = Executors.newCachedThreadPool()
         private const val MAX_TRIES = 5
         private const val MAX_STEPS = 40
         private const val MAX_LINES = 8
-        private const val MAX_NUDGES = 3
-        private val NEXT = Regex("接下来|下一步|这就|马上|我来|我先|然后我|再点|稍等|正在为你|准备|现在(就|再|来)?(点|去|打开|输入|滑|滚|选|返回|按|回|关|切)")
+        private const val MAX_REJECTED = 4
+        private const val MAX_DEAD = 3
+        private val NUMBER = Regex("^\\w+\\s+#(\\d+)")
+
+        /** Long edge of the picture the judge gets. */
+        private const val PICTURE = 768
         private const val IDLE_END_MS = 10 * 60_000L
 
         /** How long a new picture gets to reach the service. 500 was enough in 12 of 12 tries. */
@@ -466,7 +599,7 @@ class LiveSession private constructor(private val context: Context, private val 
         private fun note(text: String) = synchronized(said) { said.value = (said.value + text).takeLast(60) }
 
         @Synchronized
-        fun start(context: Context, speak: Boolean = true) {
+        fun start(context: Context, speak: Boolean = false) {
             if (current != null) return
             said.value = emptyList()
             heard.value = ""
@@ -479,7 +612,7 @@ class LiveSession private constructor(private val context: Context, private val 
             session.turn++  // at once, whatever the loop is busy with
             session.peer?.muted = true
             session.feed?.on = false
-            Consent.dismiss()
+            Notice.dismiss()
             session.loop.post { session.end(why) }
         }
 

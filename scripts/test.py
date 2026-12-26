@@ -10,8 +10,8 @@ and prints one table.
   scripts/test.py --edge             also the slower edge checks (scripts/check.sh)
   scripts/test.py -s SERIAL          one device; --no-build skips Gradle; --shots saves a picture per group
 The screen is forced on and stays on. A locked phone waits for its owner to unlock it: two minutes, or --wait MINUTES.
-Groups: 触控 文字 控件 图片 视频 浏览器 应用 标注 朗读 联网 悬浮条 录屏
-实时, 实时改句 and 实时黑屏 run only when named: they talk to the real model, cost money and send the test screens to it.
+Groups: 触控 文字 提示 控件 图片 视频 浏览器 应用 标注 朗读 联网 悬浮条 录屏
+实时, 实时改句, 实时黑屏, 实时结果 and 实时做完 run only when named: they talk to the real model, cost money and send the test screens to it.
 It takes the key from ~/.config/freehands/dashscope.key and its spoken lines from macOS `say`."""
 import argparse
 import hashlib

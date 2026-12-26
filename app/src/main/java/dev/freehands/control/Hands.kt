@@ -42,7 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/** How one line went. `ask` holds the reason when it waits for the user's yes; nothing was sent then. */
+/** How one line went. `ask` holds the reason when the user has to be told first and may cancel; nothing was sent then. */
 data class Outcome(
     val ok: Boolean,
     val via: String = "",
@@ -67,6 +67,8 @@ object Hands {
     private const val STILL_MS = 1500L
     private const val OPEN_MS = 6000L
     private const val READY_MS = 2000L
+    private const val REACT_MS = 1200L
+    private const val LATE_MS = 800L
     private const val MAX_AWAKE_MS = 30 * 60_000L
     private const val FRONT_AWAKE_MS = 60_000L
     private lateinit var context: Context
@@ -114,13 +116,33 @@ object Hands {
     fun nodes(displayId: Int): List<Node>? = access?.let { runCatching { it.nodes(displayId) }.getOrNull() }
 
     private val tables = ConcurrentHashMap<Int, List<Node>>()
+    private val reads = ConcurrentHashMap<Int, List<Node>>()
 
     /** What is on the screen as a numbered list; `tap #N` and `type #N` mean these numbers. */
     fun elements(displayId: Int): List<Node>? {
         val service = access ?: return null
-        val list = still(displayId, Hand(service) { true }, STILL_MS).orEmpty().filter { it.area > 0 }
-        tables[displayId] = list
-        return list
+        return number(displayId, still(displayId, Hand(service) { true }, STILL_MS).orEmpty())
+    }
+
+    private fun number(displayId: Int, nodes: List<Node>): List<Node> {
+        reads[displayId] = nodes
+        return Nodes.listed(nodes).also { tables[displayId] = it }
+    }
+
+    /**
+     * Whether anything on the screen has changed since [elements] last read
+     * it. An app may answer a touch late, so a "no" takes its time. Pictures
+     * without a name are not seen here.
+     */
+    fun reacted(displayId: Int, alive: () -> Boolean): Boolean {
+        val before = reads[displayId] ?: return true
+        val until = SystemClock.uptimeMillis() + REACT_MS
+        while (alive()) {
+            if ((nodes(displayId) ?: return true) != before) return true
+            if (SystemClock.uptimeMillis() > until) return false
+            SystemClock.sleep(50)
+        }
+        return true
     }
 
     fun capture(displayId: Int, maxEdge: Int = 1280): Bitmap? {
@@ -175,6 +197,7 @@ object Hands {
     fun closeBackgroundDisplay(displayId: Int) {
         keepAwake(displayId, false)
         tables.remove(displayId)
+        reads.remove(displayId)
         Ink.clear(displayId)
         runCatching { ShellLink.service.value?.releaseDisplay(displayId) }
     }
@@ -248,19 +271,37 @@ object Hands {
         if (action is Action.WaitFor) return waitFor(action, display, access)
         val touches = action is Action.Scroll || action is Action.Pinch || action is Action.Tap || action is Action.TapText || action is Action.LongPress || action is Action.Swipe ||
             action is Action.DoubleTap || action is Action.Drag || action is Action.TapElement || action is Action.Type && action.element != null
-        val nodes = if (touches && access != null) still(display, access, STILL_MS) else nodes(display)
+        // Only what the finger is meant for has to rest: a page with a ticker or a moving map never does.
+        val aim: (List<Node>) -> Any? = when (action) {
+            is Action.TapText -> { all -> (Nodes.find(all, action.text) as? Nodes.Match.One)?.node?.let(::place) }
+            is Action.TapElement -> { all -> numbered(action.n, display, all)?.let(::place) }
+            is Action.Tap -> { all -> Nodes.under(all, action.x, action.y).map(::place) }
+            else -> { all -> all.map(::place) }
+        }
+        var nodes = if (touches && access != null) still(display, access, STILL_MS, aim) else nodes(display)
+        if (action is Action.TapText && access != null) {
+            // It may be on its way: a dialog that is just closing hides the page for a moment.
+            val until = SystemClock.uptimeMillis() + LATE_MS
+            while (nodes != null && Nodes.find(nodes, action.text) == Nodes.Match.None && access.alive() && SystemClock.uptimeMillis() < until) {
+                nodes = still(display, access, STILL_MS, aim)
+            }
+        }
         return when (action) {
             is Action.TapText -> {
                 if (nodes == null) return Outcome(false, detail = "按文字点击需要无障碍服务")
                 when (val match = Nodes.find(nodes, action.text)) {
                     Nodes.Match.None -> Outcome(false, detail = "没找到“${action.text}”")
-                    is Nodes.Match.Many -> Outcome(false, detail = "有多处匹配：${match.labels.joinToString("、")}")
-                    is Nodes.Match.One -> tapNode(match.node, nodes, display, confirmed, shell, access)
+                    is Nodes.Match.Many -> {
+                        val list = number(display, nodes)
+                        val places = match.nodes.take(6).joinToString("、") { n -> "#${list.indexOfFirst { it.at == n.at } + 1} ${n.label.take(20)}" }
+                        Outcome(false, detail = "有多处匹配，请改用编号：$places")
+                    }
+                    is Nodes.Match.One -> tapNode(match.node, nodes, display, size, confirmed, shell, access)
                 }
             }
             is Action.TapElement -> {
                 val node = numbered(action.n, display, nodes) ?: return Outcome(false, detail = "没有 #${action.n}，或它已经变了，请重新读取")
-                tapNode(node, nodes!!, display, confirmed, shell, access)
+                tapNode(node, nodes!!, display, size, confirmed, shell, access)
             }
             is Action.DoubleTap -> outside(size, action.x to action.y)
                 ?: ask(nodes, action.x, action.y, confirmed)
@@ -284,7 +325,7 @@ object Hands {
                 val node = numbered(action.element, display, nodes) ?: return Outcome(false, detail = "没有 #${action.element}，或它已经变了，请重新读取")
                 if (!node.editable) return Outcome(false, detail = "#${action.element} 不是输入框")
                 if (!node.focused) {
-                    tapNode(node, nodes!!, display, confirmed, shell, access).let { if (!it.ok) return it }
+                    tapNode(node, nodes!!, display, size, confirmed, shell, access).let { if (!it.ok) return it }
                     val until = SystemClock.uptimeMillis() + 1500
                     while (access!!.service.focusedNode(display) == null && SystemClock.uptimeMillis() < until) SystemClock.sleep(30)
                 }
@@ -303,10 +344,9 @@ object Hands {
      * Two equal reads prove nothing by themselves: while a window animates,
      * the system passes its position on only every 450 ms or so
      * (AccessibilityWindowsPopulator). So after any window change the places
-     * must hold for longer than that.
+     * must hold for longer than that. `of` says whose places count.
      */
-    private fun still(display: Int, access: Hand, ms: Long): List<Node>? {
-        fun places(nodes: List<Node>?) = nodes?.map { listOf(it.left, it.top, it.right, it.bottom) }
+    private fun still(display: Int, access: Hand, ms: Long, of: (List<Node>) -> Any? = { all -> all.map(::place) }): List<Node>? {
         val start = SystemClock.uptimeMillis()
         var last = nodes(display)
         var changedAt = 0L
@@ -314,36 +354,47 @@ object Hands {
             SystemClock.sleep(50)
             val next = nodes(display)
             val now = SystemClock.uptimeMillis()
-            if (places(next) != places(last)) changedAt = now
+            if (next?.let(of) != last?.let(of)) changedAt = now
             last = next
             if (now - maxOf(changedAt, access.service.windowsChangedAt) >= QUIET_MS) break
         }
         return last  // at the limit something keeps moving, a video or a ticker
     }
 
+    private fun place(n: Node) = listOf(n.left, n.top, n.right, n.bottom)
+
     private fun outside(size: IntArray, vararg points: Pair<Int, Int>): Outcome? =
         if (points.all { (x, y) -> x < size[0] && y < size[1] }) null
         else Outcome(false, detail = "坐标超出屏幕 ${size[0]}×${size[1]}")
 
-    /** Fails closed: a finger that lands on something unreadable asks too. */
     private fun ask(nodes: List<Node>?, x: Int, y: Int, confirmed: Boolean): Outcome? {
-        if (confirmed) return null
-        val why = if (nodes.isNullOrEmpty()) "读不到这里是什么控件" else SafetyRules.reasonToAsk(Nodes.under(nodes, x, y))
-        return why?.let { Outcome(false, detail = "需要你确认", ask = it) }
+        if (confirmed || nodes == null) return null
+        return SafetyRules.reason(Nodes.under(nodes, x, y))?.let { Outcome(false, detail = "要先提示你", ask = it) }
     }
+
+    /** What the list calls this number; null when it has no name. */
+    fun label(n: Int, display: Int): String? = tables[display]?.getOrNull(n - 1)?.label?.ifEmpty { null }
 
     /** The element that had this number, where it is now. Another one in its place is not it. */
     private fun numbered(n: Int, display: Int, nodes: List<Node>?): Node? {
         val was = tables[display]?.getOrNull(n - 1) ?: return null
         val same = nodes?.filter { it.role == was.role && it.label == was.label && it.packageName == was.packageName }.orEmpty()
-        return same.firstOrNull { it.left == was.left && it.top == was.top } ?: same.singleOrNull()
+        return same.lastOrNull { it.left == was.left && it.top == was.top && it.right == was.right && it.bottom == was.bottom }
+            ?: same.firstOrNull { it.left == was.left && it.top == was.top } ?: same.singleOrNull()
     }
 
-    private fun tapNode(node: Node, nodes: List<Node>, d: Int, confirmed: Boolean, shell: Helper?, access: Hand?): Outcome {
-        ask(nodes, node.centerX, node.centerY, confirmed)?.let { return it }
-        // A web page can answer "clicked" to accessibility and do nothing, so it gets a real touch.
-        return if (!node.web && access != null && access.alive() && access.service.click(d, node)) Outcome(true, "无障碍控件")
-        else press(d, node.centerX, node.centerY, 60, shell, access)
+    /**
+     * A real touch wherever a finger can reach it. Web pages and apps that
+     * draw their own controls answer "clicked" to accessibility and do
+     * nothing. That click is for what lies under something else.
+     */
+    private fun tapNode(node: Node, nodes: List<Node>, d: Int, size: IntArray, confirmed: Boolean, shell: Helper?, access: Hand?): Outcome {
+        val at = Nodes.spot(nodes, node, size[0], size[1])
+        val (x, y) = at ?: (node.centerX to node.centerY)
+        ask(nodes, x, y, confirmed)?.let { return it }
+        if (at != null) return press(d, x, y, 60, shell, access)
+        if (!node.web && access != null && access.alive() && access.service.click(d, node)) return Outcome(true, "无障碍控件")
+        return Outcome(false, detail = "它被别的东西挡住了，点不到。先关掉挡住它的，或者滚动一下")
     }
 
     /** Freehands' own bar must not take a touch meant for the app under it. Only where a finger comes down counts. */
@@ -491,15 +542,9 @@ object Hands {
     private fun key(
         d: Int, key: Key, nodes: List<Node>?, confirmed: Boolean, shell: Helper?, access: Hand?,
     ): Outcome {
-        // Enter in a chat box sends; on a focused button it presses it.
+        // On a focused button Enter presses it. In a field it searches or sends, and nothing tells which.
         if (key == Key.ENTER && !confirmed) {
-            val focused = nodes?.firstOrNull { it.focused }
-            val why = when {
-                nodes == null -> "读不到回车会作用在哪里"
-                focused == null || focused.editable && !SEARCH.containsMatchIn(focused.label) -> "回车可能会发送或提交"
-                else -> SafetyRules.reasonToAsk(listOf(focused))
-            }
-            if (why != null) return Outcome(false, detail = "需要你确认", ask = why)
+            nodes?.firstOrNull { it.focused }?.let { SafetyRules.reason(listOf(it)) }?.let { return Outcome(false, detail = "要先提示你", ask = it) }
         }
         when (key) {
             Key.SELECT_ALL, Key.COPY, Key.CUT, Key.PASTE -> {
@@ -558,7 +603,6 @@ object Hands {
     }
 
     private val ASKERS = setOf("com.miui.securitycenter", "android", "com.android.intentresolver")
-    private val SEARCH = Regex("搜索|查找|search|find", RegexOption.IGNORE_CASE)
 
     private fun open(app: String, display: Int, shell: IShellService?, access: Hand?): Outcome {
         val found = Apps.resolve(context, app)
@@ -626,8 +670,8 @@ object Hands {
         }
         return when {
             !access.alive() -> Outcome(false, via)
-            // HyperOS asks once per pair of apps. The answer is the user's.
-            front in ASKERS -> Outcome(false, via, "系统在询问用哪个应用打开或是否允许，请你在手机上选择")
+            // HyperOS asks once per pair of apps.
+            front in ASKERS -> Outcome(false, via, "系统在询问用哪个应用打开，或是否允许。先选一项，再继续")
             // Some apps hand over to another package at once (a login or a web page).
             front != null && (front != before || target == null) -> Outcome(true, via, if (front == before) "仍是 $front，可能是在同一个应用里打开的" else "现在显示的是 $front")
             else -> Outcome(false, via, "应用没有出现在屏幕上（现在是 ${front ?: "空白"}）")

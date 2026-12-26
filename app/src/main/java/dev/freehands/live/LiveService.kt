@@ -47,7 +47,7 @@ class LiveService : Service() {
             START -> {
                 LiveSession.onEnd = { stopSelf() }
                 if (consent != null && LiveSession.state.value == LiveState.OFF) Recording.begin(this, consent, ::recordingEnded)
-                LiveSession.start(this, intent.getBooleanExtra(SPEAK, true))
+                LiveSession.start(this, intent.getBooleanExtra(SPEAK, false))
             }
             else -> if (LiveSession.state.value == LiveState.OFF) stopSelf()
         }
@@ -108,7 +108,7 @@ class LiveService : Service() {
          * Needs the microphone permission, and Freehands on the screen: Android lets no app start this unseen.
          * Without the shell helper also `consent`, the answer to [Recording.ask].
          */
-        fun start(context: Context, speak: Boolean = true, consent: Intent? = null) {
+        fun start(context: Context, speak: Boolean = false, consent: Intent? = null) {
             context.startForegroundService(Intent(context, LiveService::class.java).setAction(START).putExtra(SPEAK, speak).putExtra(SCREEN, consent))
         }
     }

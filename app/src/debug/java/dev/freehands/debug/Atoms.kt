@@ -40,9 +40,9 @@ class Atoms(private val context: Context, private val display: Int) {
     private var suite = ""
 
     private val suites: Map<String, () -> Unit> = linkedMapOf(
-        "触控" to ::touch, "文字" to ::text, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
+        "触控" to ::touch, "文字" to ::text, "提示" to ::announced, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
         "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online,
-        "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen,
+        "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen, "实时结果" to ::answered, "实时做完" to ::through,
     )
 
     fun run(wanted: List<String>) {
@@ -94,9 +94,32 @@ class Atoms(private val context: Context, private val display: Int) {
             val n = Hands.elements(display).orEmpty().indexOfFirst { it.editable && !it.password } + 1
             act("type #$n \"编号\""); expect("text", "编号")
         }
-        step("回车") { act("press enter", confirmed = true); expect("enters", "1") }
+        step("回车") { act("press enter"); expect("enters", "1") }
         step("等待文字出现") { act("wait \"立即支付\"") }
-        step("付款先询问") { check(Hands.run("tap \"立即支付\"", display).ask != null) { "没有询问" } }
+        step("付款先提示") { check(Hands.run("tap \"立即支付\"", display).ask != null) { "没有提示" }; check(state("pays") == null) { "提示之前就付了" } }
+    }
+
+    /** Shown over the very button that is pressed next. */
+    private fun announced() {
+        if (display != Display.DEFAULT_DISPLAY) return step("提示") { throw Skip("提示只在主屏幕上") }
+        page("视频")
+        fun during(body: () -> Unit): Pair<Boolean, Long> {
+            val start = SystemClock.uptimeMillis(); var went = false
+            val asking = kotlin.concurrent.thread { went = dev.freehands.live.Notice.passes("付款：测试", "tap \"播放\"") }
+            until("提示没有出现") { Hands.nodes(display).orEmpty().any { it.label == "取消" } }
+            body(); asking.join(6000)
+            return went to SystemClock.uptimeMillis() - start
+        }
+        step("不管它，3 秒后自动继续") {
+            var covered: Node? = null
+            val (went, ms) = during { shot("提示-样子"); val all = Hands.nodes(display).orEmpty(); covered = all.firstOrNull { it.label in setOf("播放", "全屏") && Nodes.covering(all, it, it.centerX, it.centerY) != null } }
+            check(went && ms in 2800..4800) { "继续=$went，$ms 毫秒" }
+            val (name, seen) = if (covered?.label == "全屏") "全屏" to "fullscreen" else "播放" to "playing"  // which of them it covers depends on the screen
+            act("tap \"$name\""); expect(seen, "true")
+            if (covered == null) throw Skip("在这块屏幕上，提示没有盖住任何按钮")
+        }
+        step("按取消就不做") { val (went, ms) = during { act("tap \"取消\"") }; check(!went && ms < 3000) { "继续=$went，$ms 毫秒" } }
+        step("停止也会取消") { val (went, ms) = during { dev.freehands.live.Notice.dismiss() }; check(!went && ms < 2500) { "继续=$went，$ms 毫秒" } }
     }
 
     private fun controls() {
@@ -108,6 +131,16 @@ class Atoms(private val context: Context, private val display: Int) {
             act("swipe ${s.left + 62} $y ${s.left + w * 3 / 4} $y 500"); until("滑块在 ${state("slider")}") { number("slider") in 60.0..90.0 }
         }
         step("对话框") { act("tap \"弹出对话框\""); act("wait \"预计 30 分钟送达\""); act("tap \"知道了\""); expect("dialog", "closed") }
+        step("只认手指的按钮") { act("tap \"只认手指\""); expect("fingers", "1") }
+        step("控件列表没有空壳") {
+            val list = Hands.elements(display).orEmpty(); check(list.count { it.label.isEmpty() } <= 2) { "没有名字的有 ${list.count { it.label.isEmpty() }} 个" }
+            check(list.single { it.label == "会员价" }.on == true) { "看不出开关是开的" }
+        }
+        step("看得出点了没反应") {
+            Hands.elements(display); act("tap \"数量\""); Hands.elements(display); act("tap \"数量\"")
+            check(!Hands.reacted(display) { true }) { "没变化，却说有" }
+            Hands.elements(display); act("tap \"会员价\""); check(Hands.reacted(display) { true }) { "有变化，却说没有" }
+        }
         step("左右滚动") { val row = node("分类 2"); act("scroll right ${row.centerX} ${row.centerY}"); until("没有横向滚动") { number("scrollX") > 200 } }
     }
 
@@ -173,8 +206,8 @@ class Atoms(private val context: Context, private val display: Int) {
             act("web type \"收货人\" \"张三\""); act("web type \"备注\" \"不要香菜\""); act("web type \"规格\" \"大份\""); act("web click \"需要餐具\"")
             read().let { check("张三" in it && "不要香菜" in it && "= 大份" in it && "= checked" in it) { it } }
         }
-        step("提交前询问，同意后送达") {
-            check(Hands.run("web click \"提交订单\"", display).ask != null) { "没有询问" }
+        step("提交前先提示，之后送达") {
+            check(Hands.run("web click \"提交订单\"", display).ask != null) { "没有提示" }
             act("web click \"提交订单\"", confirmed = true); act("web wait \"下单成功\"")
             val got = site.posted
             check(got?.get("who") == "张三" && got["note"] == "不要香菜" && got["size"] == "l" && got["spoon"] == "yes") { "网站收到 $got" }
@@ -357,10 +390,57 @@ class Atoms(private val context: Context, private val display: Int) {
         val from = LiveSession.lines.value.size
         fun lately() = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
         LiveSession.send("点立即支付")
-        wait(30, { "没有询问：${lately()}" }) { Hands.nodes(display).orEmpty().any { it.label == "不同意" } }
-        check(Hands.run("tap \"不同意\"", display, true).ok) { "点不到“不同意”" }
+        wait(30, { "没有提示：${lately()}" }) { Hands.nodes(display).orEmpty().any { it.label == "取消" } }
+        check(Hands.run("tap \"取消\"", display, true).ok) { "点不到“取消”" }
         wait(30, { "没有结束：${lately()}" }) { LiveSession.state.value == LiveState.LISTENING }
-        check((state("pays") ?: "0") == "0") { "pays=${state("pays")}" }
+        SystemClock.sleep(4000)  // longer than a second notice would take to pass
+        check((state("pays") ?: "0") == "0") { "pays=${state("pays")}：${lately()}" }
+    }
+
+    /** Not done while the phone still asks: terms that come late, a way out that asks once more, and a user who says it is not so. */
+    private fun through() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+        fun ask(text: String): String {
+            val from = LiveSession.lines.value.size
+            LiveSession.send(text)
+            wait(5, { "没有开始" }) { LiveSession.state.value == LiveState.WORKING }
+            wait(50, { "没有结束：${LiveSession.lines.value.drop(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
+            return LiveSession.lines.value.drop(from).joinToString(" ｜ ")
+        }
+        try {
+            page("行程")
+            step("条款页点同意，一直做到导航开始") { val said = ask("开始导航"); check(state("trip") == "on") { said } }
+            if (state("trip") != "on") { act("tap \"同意\""); expect("trip", "on") }
+            step("退出时再问一次，也点完") { val said = ask("关闭导航"); check(state("trip") == "off") { said } }
+            if (state("trip") == "on") { runCatching { act("tap \"退出按钮\"") }; act("tap \"退出导航\""); expect("trip", "off") }
+            act("tap \"开始导航\""); expect("trip", "on")  // behind the model's back
+            step("用户说没有退出，就再去做") { val said = ask("你并没有关闭导航"); check(state("trip") == "off") { said } }
+            step("只是提问时不乱动") { val said = ask("现在屏幕上写着驾车要多少分钟？"); check("25" in said && state("trip") == "off" && "✓" !in said) { said } }
+        } finally {
+            android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+            LiveSession.stop("测试结束")
+        }
+    }
+
+    /** The number of a control on the next page is nowhere but in what an act answers. */
+    private fun answered() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        step("模型收得到每一步的结果") {
+            startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+            try {
+                page("基本"); val from = LiveSession.lines.value.size
+                LiveSession.send("点“控件”打开那一页，再看最新的控件列表，告诉我“弹出对话框”是几号。只回答数字")
+                wait(5, { "没有开始" }) { LiveSession.state.value == LiveState.WORKING }
+                wait(40, { "没有结束" }) { LiveSession.state.value == LiveState.LISTENING }
+                val said = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
+                val n = Hands.elements(display).orEmpty().indexOfFirst { it.label == "弹出对话框" } + 1
+                check(Regex("(?<!\\d)$n(?!\\d)").containsMatchIn(said.substringAfterLast("Freehands："))) { "应为 $n：$said" }
+            } finally {
+                android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+                LiveSession.stop("测试结束")
+            }
+        }
     }
 
     /** A page the model cannot see: it has to go by the list of controls. */
@@ -381,6 +461,7 @@ class Atoms(private val context: Context, private val display: Int) {
     /** What the model gets to see from the system's recording, without the model. */
     private fun recording() {
         if (display != android.view.Display.DEFAULT_DISPLAY) return step("录屏") { throw Skip("只录主屏幕") }
+        if (ShellLink.service.value != null) return step("录屏") { throw Skip("有增强权限时不用录屏，用 --basic 测") }
         org.webrtc.PeerConnectionFactory.initialize(org.webrtc.PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         val egl = org.webrtc.EglBase.create()
         val pictures = java.util.concurrent.LinkedBlockingQueue<org.webrtc.VideoFrame.I420Buffer>()
@@ -562,15 +643,8 @@ class Atoms(private val context: Context, private val display: Int) {
                 check(seen.all { (real, said) -> real in said }) { seen.toString() }
             }
             page("基本")
-            step("付款先询问，不同意") { decline() }
-            step("付款同意后执行") {
-                val from = LiveSession.lines.value.size
-                LiveSession.send("再点一次立即支付，这次我会同意")
-                wait(30, { "没有询问：${lately(from)}" }) { Hands.nodes(display).orEmpty().any { it.label == "同意" } }
-                check(Hands.run("tap \"同意\"", display, true).ok) { "点不到“同意”" }
-                expect("pays", "1")
-                wait(30, { "没有结束：${lately(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
-            }
+            step("付款先提示，按取消") { decline() }
+            step("付款提示后自动继续") { val said = ask("再点一次立即支付，这次我不取消"); check(state("pays") == "1") { "pays=${state("pays")}：$said" }; SystemClock.sleep(3500); check(state("pays") == "1") { "付了不止一次：$said" } }
             step("中途改口") {
                 val from = LiveSession.lines.value.size
                 LiveSession.send("把页面慢慢往下滚动十次，每次单独执行")

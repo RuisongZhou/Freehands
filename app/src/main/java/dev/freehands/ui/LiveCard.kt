@@ -42,7 +42,7 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
     val spent by LiveSession.spent.collectAsState()
     var hasKey by remember { mutableStateOf(LiveKey.has(context)) }
     var key by remember { mutableStateOf("") }
-    var speak by remember { mutableStateOf(true) }
+    var speak by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf("") }
     val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { answer ->
@@ -68,7 +68,7 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
         }
         if (state == LiveState.OFF) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("用语音回答", Modifier.weight(1f))
+                Text("用语音回答（会慢一些）", Modifier.weight(1f))
                 Switch(speak, { speak = it })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

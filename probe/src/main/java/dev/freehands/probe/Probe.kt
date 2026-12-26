@@ -105,7 +105,7 @@ class ProbeActivity : Activity() {
         val tabs = LinearLayout(this)
         val pages = listOf<Pair<String, () -> View>>(
             "基本" to { scroll }, "控件" to { controlsPage(this) }, "图片" to { picturesPage(this) },
-            "视频" to { Player(this) }, "拖放" to { dragPage(this) },
+            "视频" to { Player(this) }, "拖放" to { dragPage(this) }, "行程" to { tripPage(this) },
         )
         for ((name, make) in pages) tabs.addView(Button(this).apply {
             text = name

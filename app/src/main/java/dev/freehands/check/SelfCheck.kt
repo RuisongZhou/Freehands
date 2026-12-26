@@ -67,8 +67,8 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
         }
     }
 
-    private fun act(line: String, display: Int, confirmed: Boolean = false): String? =
-        Hands.run(line, display, confirmed).let { if (it.ok) null else "$line → ${it.detail}${it.ask?.let { why -> "（$why）" }.orEmpty()}" }
+    private fun act(line: String, display: Int): String? =
+        Hands.run(line, display).let { if (it.ok) null else "$line → ${it.detail}${it.ask?.let { why -> "（$why）" }.orEmpty()}" }
 
     private fun node(label: String, display: Int) =
         (Nodes.find(Hands.nodes(display).orEmpty(), label) as? Nodes.Match.One)?.node
@@ -107,12 +107,7 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
             act("press delete", display) ?: if (until { state().getString("text") == "Hello 你好，外" }) null
             else "靶子收到：${state().getString("text")}"
         }
-        step("回车先询问，同意后生效") {
-            val first = Hands.run("press enter", display)
-            if (first.ask == null) return@step "没有询问：${first.detail}"
-            if (count("enters") != 0f) return@step "没同意就发出了回车"
-            act("press enter", display, confirmed = true) ?: expect("enters", 1f)
-        }
+        step("回车") { act("press enter", display) ?: expect("enters", 1f) }
         step("拒绝输入密码") {
             act("tap \"密码\"", display)?.let { if ("没找到" !in it) return@step it }
             val field = Hands.nodes(display).orEmpty().firstOrNull { it.password } ?: return@step "没读到密码框"
@@ -121,14 +116,14 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
             val typed = Hands.run("type \"secret\"", display)
             if (typed.ok || count("passwordLength") > 0) "密码框收到了文字" else null
         }
-        step("支付按钮必须先问") {
+        step("支付之前先提示") {
             val target = node("立即支付", display) ?: return@step "没读到按钮"
             for (line in listOf("tap \"立即支付\"", "tap ${target.centerX} ${target.centerY}")) {
                 val asked = Hands.run(line, display)
-                if (asked.ok || asked.ask == null) return@step "$line 没有询问"
+                if (asked.ok || asked.ask == null) return@step "$line 没有提示"
             }
             SystemClock.sleep(300)
-            if (count("pays") != 0f) "没同意就按下了支付" else null
+            if (count("pays") != 0f) "提示之前就按下了支付" else null
         }
         step("双指放大") { act("zoom in", display) ?: if (until { count("scale") > 1.3f }) null else "缩放比例 ${state().getString("scale")}" }
         step("滚动") { act("scroll down", display) ?: if (until { count("scrollY") > 200f }) null else "滚动位置 ${state().getString("scrollY")}" }

@@ -77,23 +77,35 @@ class HandsService : AccessibilityService() {
     fun nodes(displayId: Int): List<Node> {
         val out = ArrayList<Node>()
         val rect = Rect()
-        fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean) {
+        fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean, window: Int) {
             if (out.size >= MAX_NODES || depth > MAX_DEPTH || !info.isVisibleToUser) return
             info.getBoundsInScreen(rect)
             val label = if (info.isPassword) "" else
                 (info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText } ?: info.contentDescription
-                    ?: info.hintText ?: "").toString()
-            if (label.isNotBlank() || info.isClickable || info.isEditable) {
+                    ?: info.hintText ?: "").toString().let { if ('<' in it) it.replace(TAGS, "") else it }
+            val mine = out.size
+            val kept = label.isNotBlank() || info.isClickable || info.isEditable
+            if (kept) {
+                @Suppress("DEPRECATION")  // the call that replaced isChecked is newer than Android 16
                 out += Node(
                     label.trim(), info.className?.toString()?.substringAfterLast('.').orEmpty(),
                     rect.left, rect.top, rect.right, rect.bottom,
                     info.isClickable, info.isEditable, info.isPassword, typing && info.isFocused, info.packageName?.toString().orEmpty(), web,
+                    if (info.isCheckable) info.isChecked else null, info.isSelected, window, mine,
                 )
             }
             val inPage = web || info.className?.endsWith("WebView") == true
-            for (i in 0 until info.childCount) info.getChild(i)?.let { walk(it, depth + 1, typing, inPage) }
+            for (i in 0 until info.childCount) info.getChild(i)?.let { walk(it, depth + 1, typing, inPage, window) }
+            if (kept) out[mine] = out[mine].copy(end = out.size - 1)
         }
-        shown(displayId).forEach { window -> window.root?.let { walk(it, 0, window.isFocused, false) } }
+        shown(displayId).forEachIndexed { i, window ->
+            // The window itself, without a name: it takes touches where it has nothing to read, as a keyboard does.
+            val frame = out.size
+            window.getBoundsInScreen(rect)
+            out += Node("", "Window", rect.left, rect.top, rect.right, rect.bottom, window = i, at = frame)
+            window.root?.let { walk(it, 0, window.isFocused, false, i) }
+            out[frame] = out[frame].copy(end = out.size - 1)
+        }
         return out
     }
 
@@ -284,6 +296,9 @@ class HandsService : AccessibilityService() {
     companion object {
         private const val MAX_NODES = 1500
         private const val MAX_DEPTH = 60
+
+        /** Some apps leave the markup of a text in what they tell accessibility. */
+        private val TAGS = Regex("</?[a-zA-Z][^<>]*>")
         private val mutable = MutableStateFlow<HandsService?>(null)
         val service: StateFlow<HandsService?> = mutable
     }

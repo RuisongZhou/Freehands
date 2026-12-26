@@ -6,8 +6,8 @@
 flowchart TD
   L[一行命令] --> P[ActionParser 解析]
   P --> H[Hands 统一入口]
-  H --> S{SafetyRules 要不要先问}
-  S -->|放行或已同意| T{哪一档可用}
+  H --> S{SafetyRules 要不要先提示}
+  S -->|直接做，或提示后没有取消| T{哪一档可用}
   T -->|增强| E[ShellService<br/>shell 身份的助手进程]
   T -->|基础| A[HandsService<br/>无障碍服务]
   E --> D[主屏幕或后台屏幕]
@@ -17,7 +17,7 @@ flowchart TD
 | 目录 | 内容 |
 |---|---|
 | `action/` | 命令格式。纯 Kotlin，不依赖安卓 |
-| `safety/` | 必须先问的规则。纯 Kotlin |
+| `safety/` | 哪些操作要先提示用户。纯 Kotlin |
 | `control/` | `Hands` 是唯一能操作屏幕的入口 |
 | `access/` | 无障碍服务和控件匹配 |
 | `shell/` | 助手进程，以及应用与它的连接 |

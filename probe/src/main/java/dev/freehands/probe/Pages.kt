@@ -66,6 +66,12 @@ internal fun controlsPage(activity: Activity): View = activity.column {
         AlertDialog.Builder(activity).setTitle("配送说明").setMessage("预计 30 分钟送达")
             .setPositiveButton("知道了") { _, _ -> State.values["dialog"] = "closed" }.show()
     }
+    // As apps with controls of their own do: "clicked" to accessibility, and nothing happens. Boxes around it say they can be pressed too.
+    addView(object : TextView(activity) {
+        init { text = "只认手指"; textSize = 20f; setPadding(40, 30, 40, 30); isClickable = true }
+        override fun performClick() = true
+        override fun onTouchEvent(e: MotionEvent): Boolean { if (e.actionMasked == MotionEvent.ACTION_UP) State.add("fingers"); return true }
+    }.let { word -> (1..12).fold(word as View) { inner, _ -> FrameLayout(activity).apply { isClickable = true; addView(inner) } } })
     val row = LinearLayout(activity)
     repeat(20) { i -> row.addView(TextView(activity).apply { text = "分类 ${i + 1}"; textSize = 20f; setPadding(40, 60, 40, 60) }) }
     addView(HorizontalScrollView(activity).apply {
@@ -85,6 +91,47 @@ private fun Context.slider(name: String, max: Int, onUser: (Int, SeekBar) -> Uni
         override fun onStartTrackingTouch(s: SeekBar?) = Unit
         override fun onStopTrackingTouch(s: SeekBar?) = Unit
     })
+}
+
+/**
+ * Like a map app: terms that come up late the first time, and a way out that
+ * asks once more, and gives up on it when nobody answers.
+ */
+internal fun tripPage(activity: Activity): View = activity.column {
+    val page = this
+    State.values["trip"] = "off"
+    var agreed = false
+    fun words(text: String, size: Float = 18f) = addView(TextView(activity).apply { this.text = text; textSize = size; setPadding(0, 30, 0, 30) })
+    fun pair(yes: String, no: String, onNo: () -> Unit, onYes: () -> Unit) = addView(LinearLayout(activity).apply {
+        for ((label, go) in listOf(yes to onYes, no to onNo)) addView(Button(activity).apply { text = label; setOnClickListener { go() } }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+    })
+    lateinit var plan: () -> Unit
+    fun trip() {
+        State.values["trip"] = "on"
+        page.removeAllViews()
+        words("148 米后右转，进入灯塔路", 26f); words("剩余 12 公里，22:14 到达")
+        fun bar() { button("退出按钮") { shut ->
+            page.removeView(shut)
+            val late = Runnable { page.removeViewAt(page.childCount - 1); bar() }
+            page.postDelayed(late, 8000)
+            pair("退出导航", "取消", { page.removeCallbacks(late); late.run() }) { page.removeCallbacks(late); State.values["trip"] = "off"; plan() }
+        } }
+        bar()
+    }
+    plan = {
+        page.removeAllViews()
+        words("我的位置 → 海边公园", 24f); words("驾车 25 分钟，12 公里")
+        button("开始导航") {
+            if (agreed) trip() else page.postDelayed({
+                page.removeAllViews()
+                words("驾车导航使用提示", 24f); words("使用导航时，会用到你的位置。请阅读并同意后继续。")
+                button("同意") { agreed = true; trip() }
+                button("取消") { plan() }
+            }, 1500)
+        }
+        button("收藏路线") { State.add("kept") }
+    }
+    plan()
 }
 
 /** An album: swipe between pictures, double tap or pinch to zoom, hold for a menu. */
