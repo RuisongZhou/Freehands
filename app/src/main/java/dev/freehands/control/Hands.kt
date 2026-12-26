@@ -27,6 +27,7 @@ import dev.freehands.action.Parsed
 import dev.freehands.action.Shape
 import dev.freehands.draw.Glow
 import dev.freehands.draw.Ink
+import dev.freehands.draw.Veil
 import dev.freehands.live.Caption
 import dev.freehands.live.LiveSession
 import dev.freehands.media.Photos
@@ -122,9 +123,11 @@ object Hands {
         return list
     }
 
-    fun capture(displayId: Int, maxEdge: Int = 1280): Bitmap? =
-        shell?.let { runCatching { it.capture(displayId, maxEdge) }.getOrNull() }
+    fun capture(displayId: Int, maxEdge: Int = 1280): Bitmap? {
+        fun take() = shell?.let { runCatching { it.capture(displayId, maxEdge) }.getOrNull() }
             ?: access?.let { runCatching { it.screenshot(displayId) }.getOrNull() }
+        return if (displayId == Display.DEFAULT_DISPLAY) Veil.lifted(::take) else take()
+    }
 
     fun size(displayId: Int): IntArray? {
         shell?.let { s -> runCatching { s.displaySize(displayId) }.getOrNull()?.let { return it } }
@@ -167,7 +170,7 @@ object Hands {
     }
 
     /** Work in front keeps the screen on, until a minute after its last line. A stop lets go at once. */
-    private fun keepFrontAwake() = front.acquire(FRONT_AWAKE_MS)
+    fun stayAwake(ms: Long = FRONT_AWAKE_MS) = front.acquire(ms)
 
     fun closeBackgroundDisplay(displayId: Int) {
         keepAwake(displayId, false)
@@ -214,7 +217,7 @@ object Hands {
         if (display == Display.DEFAULT_DISPLAY && context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             return Outcome(false, detail = "手机已锁屏，不在锁屏界面上操作")
         }
-        if (display == Display.DEFAULT_DISPLAY) keepFrontAwake()
+        if (display == Display.DEFAULT_DISPLAY) stayAwake()
         if (display != Display.DEFAULT_DISPLAY) {
             val state = context.getSystemService(DisplayManager::class.java).getDisplay(display)?.state
                 ?: return Outcome(false, detail = "屏幕不存在或已关闭")

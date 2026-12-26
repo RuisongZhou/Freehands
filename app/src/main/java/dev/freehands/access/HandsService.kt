@@ -141,9 +141,12 @@ class HandsService : AccessibilityService() {
     }
 
     fun drag(displayId: Int, line: FloatArray, durationMs: Int, alive: () -> Boolean): Boolean {
-        val hold = GestureDescription.StrokeDescription(path(floatArrayOf(line[0], line[1], line[0], line[1])), 0, 650, true)
+        // One pixel of movement: a finger that rests is only a "down" to the system, and the hold is over at once.
+        val x = if (line[0] < 1) line[0] + 1 else line[0] - 1
+        val hold = GestureDescription.StrokeDescription(path(floatArrayOf(line[0], line[1], x, line[1])), 0, 650, true)
+        val move = path(floatArrayOf(x, line[1], line[2], line[3]))
         return play(displayId, 650, alive, listOf(hold)) &&
-            play(displayId, durationMs, alive, listOf(hold.continueStroke(path(line), 0, durationMs.toLong(), false)))
+            play(displayId, durationMs, alive, listOf(hold.continueStroke(move, 0, durationMs.toLong(), false)))
     }
 
     private fun path(line: FloatArray) = Path().apply { moveTo(line[0], line[1]); lineTo(line[2], line[3]) }
@@ -251,8 +254,18 @@ class HandsService : AccessibilityService() {
     fun enter(displayId: Int): Boolean =
         focusedField(displayId)?.performAction(AccessibilityAction.ACTION_IME_ENTER.id) == true
 
-    /** The system's own screenshot, no recording dialog. The platform allows about three a second. */
+    /** The system's own screenshot, no recording dialog. The platform allows about three a second, so one too early waits. */
     fun screenshot(displayId: Int): Bitmap? {
+        repeat(5) {
+            val (picture, error) = shoot(displayId)
+            if (error != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return picture
+            SystemClock.sleep(100)
+        }
+        return null
+    }
+
+    private fun shoot(displayId: Int): Pair<Bitmap?, Int> {
+        var error = 0
         val done = CountDownLatch(1)
         val result = AtomicReference<Bitmap?>()
         takeScreenshot(displayId, mainExecutor, object : TakeScreenshotCallback {
@@ -262,10 +275,10 @@ class HandsService : AccessibilityService() {
                 }
                 done.countDown()
             }
-            override fun onFailure(errorCode: Int) = done.countDown()
+            override fun onFailure(errorCode: Int) { error = errorCode; done.countDown() }
         })
         done.await(3, TimeUnit.SECONDS)
-        return result.get()
+        return result.get() to error
     }
 
     companion object {

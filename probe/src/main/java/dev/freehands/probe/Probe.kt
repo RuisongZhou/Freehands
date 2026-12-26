@@ -34,6 +34,7 @@ object State {
 class ProbeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        shown = java.lang.ref.WeakReference(this)
         State.values["display"] = display!!.displayId.toString()
         State.values["alive"] = "1"
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 0, 40, 0) }
@@ -134,12 +135,16 @@ class ProbeActivity : Activity() {
         State.values["alive"] = "0"
         super.onDestroy()
     }
+
+    companion object { @Volatile var shown: java.lang.ref.WeakReference<ProbeActivity>? = null }
 }
 
 class StateProvider : ContentProvider() {
     override fun onCreate() = true
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method == "reset") State.reset()
+        // A fresh start where nobody may force-stop it.
+        if (method == "quit") ProbeActivity.shown?.get()?.let { it.runOnUiThread { it.finishAndRemoveTask() } }
         return Bundle().apply { State.values.forEach { (k, v) -> putString(k, v) } }
     }
     override fun query(uri: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?) =

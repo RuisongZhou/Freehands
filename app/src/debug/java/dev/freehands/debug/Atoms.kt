@@ -17,6 +17,7 @@ import dev.freehands.live.LiveKey
 import dev.freehands.live.LiveService
 import dev.freehands.live.LiveSession
 import dev.freehands.live.LiveState
+import dev.freehands.live.Recording
 import dev.freehands.control.Outcome
 import dev.freehands.media.Photos
 import dev.freehands.media.Speech
@@ -41,7 +42,7 @@ class Atoms(private val context: Context, private val display: Int) {
     private val suites: Map<String, () -> Unit> = linkedMapOf(
         "触控" to ::touch, "文字" to ::text, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
         "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online,
-        "悬浮条" to ::caption, "实时" to ::live, "实时改句" to ::correcting,
+        "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen,
     )
 
     fun run(wanted: List<String>) {
@@ -147,8 +148,8 @@ class Atoms(private val context: Context, private val display: Int) {
             val a = frame(); until("画面没有变化") { frame().let { it >= 0 && it != a } }
         }
         step("暂停") { act("tap \"暂停\""); expect("playing", "false"); val a = state("position"); SystemClock.sleep(300); check(state("position") == a) { "还在播放" } }
-        step("读取播放状态") { val out = act("media status \"$PROBE\""); check("duration=12000" in out.data!!) { out.data!! } }
-        step("跳到第 8 秒，画面正确") { act("media seek 8 \"$PROBE\""); until("位置 ${state("position")}，画面第 ${frame()} 秒") { abs(number("position") - 8000) < 400 && frame() == 8 } }
+        step("读取播放状态") { enhanced(); val out = act("media status \"$PROBE\""); check("duration=12000" in out.data!!) { out.data!! } }
+        step("跳到第 8 秒，画面正确") { enhanced(); act("media seek 8 \"$PROBE\""); until("位置 ${state("position")}，画面第 ${frame()} 秒") { abs(number("position") - 8000) < 400 && frame() == 8 } }
         step("媒体命令播放和暂停") { act("media play \"$PROBE\""); expect("playing", "true"); act("media pause \"$PROBE\""); expect("playing", "false") }
         step("拖动进度条") {
             val s = node("播放进度"); val w = s.right - s.left; val from = s.left + 60 + (w - 120) * number("position").toInt() / 12000
@@ -193,7 +194,10 @@ class Atoms(private val context: Context, private val display: Int) {
         step("用系统浏览器打开链接") {
             val link = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse("https://example.com/"))
             if (link.resolveActivity(context.packageManager) == null) throw Skip("没有系统浏览器")
-            val before = front(); act("open \"https://example.com/\""); check(front() != before) { "还是 $before" }
+            val before = front()
+            val out = Hands.run("open \"https://example.com/\"", display)
+            if ("系统在询问" in out.detail) { Hands.run("press back", display); throw Skip("系统在问是否允许打开浏览器，这要手机主人自己选") }
+            check(out.ok) { out.detail }; check(front() != before) { "还是 $before" }
         }
     }
 
@@ -311,8 +315,10 @@ class Atoms(private val context: Context, private val display: Int) {
             }
             step("收起、拖动、展开") {
                 until("没有回来") { Caption.at != null }; finger("收起"); until("没有收起") { Caption.at!!.width() < 300 }; SystemClock.sleep(500)
-                val c = Caption.at!!; val shell = ShellLink.service.value!!
-                shell.swipe(shell.ticket(), display, c.exactCenterX(), c.exactCenterY(), 300f, 1200f, 500)
+                val c = Caption.at!!; val line = floatArrayOf(c.exactCenterX(), c.exactCenterY(), 300f, 1200f)
+                val shell = ShellLink.service.value
+                if (shell != null) shell.swipe(shell.ticket(), display, line[0], line[1], line[2], line[3], 500)
+                else HandsService.service.value!!.gesture(display, 500, { true }, line)
                 until("没有拖动：${Caption.at}") { Caption.at!!.let { abs(it.centerY() - 1200) < 150 && it.centerX() < 500 } }; SystemClock.sleep(500)
                 finger("展开"); until("没有展开") { Caption.at!!.width() > 600 }
             }
@@ -341,15 +347,141 @@ class Atoms(private val context: Context, private val display: Int) {
             HandsService.service.value!!.clearCache()
             HandsService.service.value!!.windows.any { w -> w.root?.takeIf { it.contentDescription == Caption.NAME }?.let(::find) == true }
         }
-        val shell = ShellLink.service.value!!
-        check(shell.press(shell.ticket(), display, spot.exactCenterX(), spot.exactCenterY(), 60)) { "点不到“$label”" }
+        val (x, y) = spot.exactCenterX() to spot.exactCenterY()
+        val done = ShellLink.service.value?.let { it.press(it.ticket(), display, x, y, 60) }
+            ?: HandsService.service.value!!.gesture(display, 60, { true }, floatArrayOf(x, y, x, y))
+        check(done) { "点不到“$label”" }
+    }
+
+    private fun decline() {
+        val from = LiveSession.lines.value.size
+        fun lately() = LiveSession.lines.value.drop(from).joinToString(" ｜ ")
+        LiveSession.send("点立即支付")
+        wait(30, { "没有询问：${lately()}" }) { Hands.nodes(display).orEmpty().any { it.label == "不同意" } }
+        check(Hands.run("tap \"不同意\"", display, true).ok) { "点不到“不同意”" }
+        wait(30, { "没有结束：${lately()}" }) { LiveSession.state.value == LiveState.LISTENING }
+        check((state("pays") ?: "0") == "0") { "pays=${state("pays")}" }
+    }
+
+    /** A page the model cannot see: it has to go by the list of controls. */
+    private fun unseen() {
+        if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
+        step("画面是黑的，按控件列表操作") {
+            startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
+            try { page("基本"); act("tap \"受保护页面\""); expect("secure", "1"); decline() } finally {
+                android.util.Log.i("FreehandsTest", "LIVE cost=${LiveSession.spent.value} " + LiveSession.lines.value.joinToString(" ｜ "))
+                LiveSession.stop("测试结束")
+            }
+        }
+    }
+
+    private fun startLive(speak: Boolean) =
+        if (ShellLink.service.value != null) LiveService.start(context, speak) else RecordActivity.start(HandsService.service.value!!, true, speak)
+
+    /** What the model gets to see from the system's recording, without the model. */
+    private fun recording() {
+        if (display != android.view.Display.DEFAULT_DISPLAY) return step("录屏") { throw Skip("只录主屏幕") }
+        org.webrtc.PeerConnectionFactory.initialize(org.webrtc.PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
+        val egl = org.webrtc.EglBase.create()
+        val pictures = java.util.concurrent.LinkedBlockingQueue<org.webrtc.VideoFrame.I420Buffer>()
+        val to = object : org.webrtc.CapturerObserver {
+            override fun onCapturerStarted(ok: Boolean) = Unit
+            override fun onCapturerStopped() = Unit
+            override fun onFrameCaptured(frame: org.webrtc.VideoFrame) { pictures.put(frame.buffer.toI420()!!) }  // at once: slow work here would hold up the feed
+        }
+        var feed: dev.freehands.live.ScreenFeed? = null
+        val waits = ArrayList<Long>()
+        fun open() { feed = dev.freehands.live.ScreenFeed(context, egl.eglBaseContext, to) { }.also { check(it.start()) { "录不到画面" } } }
+        /** One look, as before every request to the model: the first picture of it. */
+        fun look(): Bitmap {
+            feed!!.on = false; SystemClock.sleep(40); while (true) (pictures.poll() ?: break).release()
+            val t = SystemClock.uptimeMillis(); feed!!.on = true
+            val first = pictures.poll(3, java.util.concurrent.TimeUnit.SECONDS) ?: error("没有画面")
+            waits += SystemClock.uptimeMillis() - t
+            feed!!.on = false
+            return bitmap(first).also { first.release() }
+        }
+        fun colour(b: Bitmap) = second(b, b.width / 2, (b.height * 0.55).toInt())
+        try {
+            step("同意后开始") {
+                RecordActivity.start(HandsService.service.value!!, false)
+                wait(20, { "没有开始，需要在手机上同意录屏" }) { Recording.on }; open()
+            }
+            if (feed == null) return
+            page("图片")
+            step("看到当前画面") { until("图片没有出来") { seen() == 0 }; val b = look(); check(maxOf(b.width, b.height) == 1280) { "${b.width}×${b.height}" }; check(colour(b) == 0) { "颜色是 ${colour(b)}" } }
+            step("操作后是新画面") {
+                for (n in listOf(1, 2, 1, 0)) {
+                    val a = album(); val left = state("picture")!!.toInt() - 1 < n
+                    act(if (left) "swipe ${a.right - 100} ${a.centerY} ${a.left + 100} ${a.centerY} 200" else "swipe ${a.left + 100} ${a.centerY} ${a.right - 100} ${a.centerY} 200")
+                    expect("picture", "${n + 1}"); SystemClock.sleep(700)
+                    colour(look()).let { check(it == n * 4) { "第 ${n + 1} 张的颜色是 $it" } }
+                }
+            }
+            page("控件")  // not the first page: it has a password field, and HyperOS then records black
+            step("没有光圈和悬浮条") {
+                until("光圈没有熄灭") { !Glow.shown }; val clean = look(); check(lit(clean) == 4) { "画面是黑的" }
+                LiveSession.heard.value = "点一下点我"; LiveSession.state.value = LiveState.WORKING
+                until("光圈或悬浮条没有出现") { Glow.shown && Caption.at != null }; SystemClock.sleep(900)
+                val k = clean.width / Hands.size(display)!![0].toDouble(); val bar = Caption.at!!
+                fun dirty(b: Bitmap): Int { var n = 0
+                    fun at(x: Int, y: Int) { if (far(b.getPixel(x, y), clean.getPixel(x, y))) n++ }
+                    for (y in (bar.top * k).toInt() until (bar.bottom * k).toInt() step 3) for (x in (bar.left * k).toInt() until (bar.right * k).toInt() step 3) at(x, y)
+                    for (y in b.height / 4 until b.height * 3 / 4 step 4) for (x in listOf(1, 3, 6, b.width - 2, b.width - 4, b.width - 7)) at(x, y)
+                    return n }
+                val seen = List(15) { val b = look(); SystemClock.sleep(it * 23L % 260); dirty(b).also { n -> if (n > 30) save(b, "录屏-有悬浮条") } }
+                check(seen.all { it <= 30 }) { "15 张里有 ${seen.count { it > 30 }} 张拍到了：$seen" }
+                until("拍完没有恢复") { dev.freehands.draw.Veil.level == 1f }; save(look(), "录屏-画面")
+                Glow.inCaptures = true
+                try { LiveSession.state.value = LiveState.OFF; until("没有收起") { !Glow.shown && Caption.at == null }; LiveSession.state.value = LiveState.WORKING; SystemClock.sleep(1500)
+                    dirty(look()).let { check(it > 300) { "这项检查本身不灵：露出来时只有 $it 处不同" } } } finally { Glow.inCaptures = false }
+            }
+            LiveSession.state.value = LiveState.OFF
+            runCatching { until("") { !Glow.shown } }  // the one that captures do show
+            step("横屏") {
+                page("控件"); look(); act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
+                val b = look(); save(b, "录屏-横屏"); check(b.width == 1280 && b.height < b.width) { "${b.width}×${b.height}" }
+                check(lit(b) == 4) { "四边有 ${4 - lit(b)} 边是黑的" }
+                page("图片"); until("没有转回竖屏") { Hands.size(display)!!.let { it[0] < it[1] } }; until("图片没有出来") { seen() == 0 }; colour(look()).let { check(it == 0) { "转回后颜色是 $it" } }
+            }
+            step("认出不让录的页面") {
+                check(!feed!!.hidden) { "普通页面被当成了黑屏" }
+                page("基本"); act("tap \"受保护页面\""); expect("secure", "1"); SystemClock.sleep(600); save(look(), "录屏-不让录"); check(feed!!.hidden) { "没有认出来" }
+                page("图片"); until("图片没有出来") { seen() == 0 }; look(); check(!feed!!.hidden) { "回到普通页面后还当是黑屏" }
+            }
+            step("重连后不用再同意") { feed!!.close(); SystemClock.sleep(300); open(); check(colour(look()) == 0) { "颜色不对" } }
+            step("停止后不再录") { feed!!.close(); feed = null; Recording.end(); check(!Recording.on) }
+            android.util.Log.i("FreehandsTest", "RECORDING first picture after ms $waits")
+        } finally {
+            LiveSession.state.value = LiveState.OFF
+            feed?.close(); Recording.end(); egl.release()
+            context.stopService(android.content.Intent(context, RecordService::class.java))
+        }
+    }
+
+    /** At how many of its four sides the light page reaches the edge of the picture. */
+    private fun lit(b: Bitmap) = listOf(b.width / 2 to 3, b.width / 2 to b.height - 4, 3 to b.height / 2, b.width - 4 to b.height / 2)
+        .count { (x, y) -> b.getPixel(x, y).let { Color.red(it) + Color.green(it) + Color.blue(it) > 300 } }
+    private fun far(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b)) > 60
+    private fun save(b: Bitmap, name: String) = File(context.filesDir, "shots").apply { mkdirs() }.resolve("$name.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 90, it) }
+
+    private fun bitmap(p: org.webrtc.VideoFrame.I420Buffer): Bitmap {
+        val out = IntArray(p.width * p.height)
+        for (y in 0 until p.height) for (x in 0 until p.width) {
+            val l = 1.164 * ((p.dataY.get(y * p.strideY + x).toInt() and 255) - 16)
+            val u = (p.dataU.get(y / 2 * p.strideU + x / 2).toInt() and 255) - 128
+            val v = (p.dataV.get(y / 2 * p.strideV + x / 2).toInt() and 255) - 128
+            fun c(n: Double) = n.toInt().coerceIn(0, 255)
+            out[y * p.width + x] = Color.rgb(c(l + 1.596 * v), c(l - 0.392 * u - 0.813 * v), c(l + 2.017 * u))
+        }
+        return Bitmap.createBitmap(out, p.width, p.height, Bitmap.Config.ARGB_8888)
     }
 
     /** The real thing: a sentence heard wrong, corrected on the bar while the model already works on it. */
     private fun correcting() {
         if (!LiveKey.has(context)) return step("连接") { throw Skip("没有 API Key") }
         wait(5, { "上一个会话没有关掉" }) { LiveSession.state.value == LiveState.OFF }; SystemClock.sleep(500)
-        step("连接") { LiveService.start(context, speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING } }
+        step("连接") { startLive(speak = false); wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING } }
         if (LiveSession.state.value != LiveState.LISTENING) return
         try {
             page("控件")
@@ -403,7 +535,7 @@ class Atoms(private val context: Context, private val display: Int) {
         }
         fun connected() = wait(20, { "没有连上：${LiveSession.lines.value.lastOrNull()}" }) { LiveSession.state.value == LiveState.LISTENING }
 
-        step("连接") { LiveService.start(context, speak = false); connected() }
+        step("连接") { startLive(speak = false); connected() }
         if (LiveSession.state.value != LiveState.LISTENING) return
         try {
             page("基本")
@@ -430,14 +562,7 @@ class Atoms(private val context: Context, private val display: Int) {
                 check(seen.all { (real, said) -> real in said }) { seen.toString() }
             }
             page("基本")
-            step("付款先询问，不同意") {
-                val from = LiveSession.lines.value.size
-                LiveSession.send("点立即支付")
-                wait(30, { "没有询问：${lately(from)}" }) { Hands.nodes(display).orEmpty().any { it.label == "不同意" } }
-                check(Hands.run("tap \"不同意\"", display, true).ok) { "点不到“不同意”" }
-                wait(30, { "没有结束：${lately(from)}" }) { LiveSession.state.value == LiveState.LISTENING }
-                check((state("pays") ?: "0") == "0") { "pays=${state("pays")}" }
-            }
+            step("付款先询问，不同意") { decline() }
             step("付款同意后执行") {
                 val from = LiveSession.lines.value.size
                 LiveSession.send("再点一次立即支付，这次我会同意")
@@ -469,7 +594,7 @@ class Atoms(private val context: Context, private val display: Int) {
                 check(number("scrollY") == at) { "停止后还在滚动" }; check(took < 1500) { "$took 毫秒才断开" }
             }
             step("语音回答（不出声）") {
-                LiveService.start(context, speak = true); connected(); LiveSession.quiet()
+                startLive(speak = true); connected(); LiveSession.quiet()
                 val said = ask("不要操作，用一句话介绍你自己")
                 wait(8, { "没有收到声音：$said" }) { (LiveSession.stats("inbound-rtp", "audio")["totalAudioEnergy"] as? Double ?: 0.0) > 0.001 }
             }
@@ -536,12 +661,18 @@ class Atoms(private val context: Context, private val display: Int) {
     private fun read(): String = act("web read").data!!
 
     private fun page(name: String) {
-        ShellLink.service.value?.forceStop(PROBE)
+        val shell = ShellLink.service.value
+        if (shell != null) shell.forceStop(PROBE)
+        else if (state("alive") == "1") {
+            tell("quit"); until("靶子没有退出") { state("alive") != "1" }; tell("reset")
+        }
         act("open \"$PROBE\"")
         if (name != "基本") { act("tap \"$name\""); expect("page", name) }
     }
 
-    private fun ask(): Bundle = context.contentResolver.call(Uri.parse("content://$PROBE"), "state", null, null) ?: Bundle()
+    private fun tell(method: String): Bundle? = context.contentResolver.call(Uri.parse("content://$PROBE"), method, null, null)
+    private fun ask(): Bundle = tell("state") ?: Bundle()
+    private fun enhanced() { if (ShellLink.service.value == null) throw Skip("需要增强权限") }
     private fun state(name: String) = runCatching { ask().getString(name) }.getOrNull()
     private fun number(name: String) = state(name)?.toDoubleOrNull() ?: 0.0
     private fun expect(name: String, value: String) = until({ "$name=${state(name)}，应为 $value" }) { state(name) == value }

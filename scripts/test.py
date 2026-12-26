@@ -6,11 +6,12 @@ and prints one table.
   scripts/test.py                    everything, in front on the main screen: the phone is taken over until it is done
   scripts/test.py 图片 视频 浏览器       only these groups
   scripts/test.py --background       on a background screen instead
+  scripts/test.py --basic            without the enhanced tier: its helper is stopped, and started again at the end
   scripts/test.py --edge             also the slower edge checks (scripts/check.sh)
   scripts/test.py -s SERIAL          one device; --no-build skips Gradle; --shots saves a picture per group
 The screen is forced on and stays on. A locked phone waits for its owner to unlock it: two minutes, or --wait MINUTES.
-Groups: 触控 文字 控件 图片 视频 浏览器 应用 标注 朗读 联网 悬浮条
-实时 and 实时改句 run only when named: they talk to the real model, cost money and send the test screens to it.
+Groups: 触控 文字 控件 图片 视频 浏览器 应用 标注 朗读 联网 悬浮条 录屏
+实时, 实时改句 and 实时黑屏 run only when named: they talk to the real model, cost money and send the test screens to it.
 It takes the key from ~/.config/freehands/dashscope.key and its spoken lines from macOS `say`."""
 import argparse
 import hashlib
@@ -76,13 +77,24 @@ class Device:
                 break
         self.shell("am start -W -n dev.freehands/.ui.MainActivity")
         time.sleep(2)
-        if not self.shell("pidof freehands_helper"):
-            subprocess.run([str(ROOT / "scripts/start-helper.sh"), self.serial], capture_output=True, timeout=30,
-                           env={**os.environ, "PATH": f"{SDK}/platform-tools:{os.environ['PATH']}"})
+        if self.basic:
+            self.shell("kill $(pidof freehands_helper)")
             time.sleep(1)
-        if "dev.freehands/" not in self.shell("settings get secure enabled_accessibility_services"):
+        elif not self.shell("pidof freehands_helper"):
+            self.helper()
+        on = self.shell("settings get secure enabled_accessibility_services")
+        if "dev.freehands/" not in on and self.basic:
+            mine = "dev.freehands/dev.freehands.access.HandsService"
+            self.shell(f"settings put secure enabled_accessibility_services {mine if on in ('', 'null') else on + ':' + mine}")
+            time.sleep(3)
+        elif "dev.freehands/" not in on:
             self.hook("GRANT")
             time.sleep(3)
+
+    def helper(self):
+        subprocess.run([str(ROOT / "scripts/start-helper.sh"), self.serial], capture_output=True, timeout=30,
+                       env={**os.environ, "PATH": f"{SDK}/platform-tools:{os.environ['PATH']}"})
+        time.sleep(1)
 
     def unlocked(self):
         """The lock itself is the owner's: this only brings it up and waits."""
@@ -99,13 +111,18 @@ class Device:
     def run(self, groups, background):
         """With the screen on, in either mode: HyperOS freezes apps on a background display once the phone sleeps."""
         stay = self.shell("settings get global stay_on_while_plugged_in")
-        self.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP")
+        had = self.shell("pidof freehands_helper")
+        # Stands in for the user's yes to the system's recording dialog, for the test only.
+        self.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP; appops set dev.freehands PROJECT_MEDIA allow")
         try:
             if not background:
                 self.unlocked()
             self.prepare()
             return self.steps(groups, background)
         finally:
+            self.shell("appops set dev.freehands PROJECT_MEDIA default")
+            if self.basic and had:
+                self.helper()
             self.shell(f"settings put global stay_on_while_plugged_in {stay if stay.isdigit() else 0}")
 
     def give(self, name, data):
@@ -134,7 +151,7 @@ class Device:
         self.shell("run-as dev.freehands rm -f files/atoms.json")
         extras = (f"--es suites '{','.join(groups)}' " if groups else "") + ("--ez background true" if background else "")
         self.hook("ATOMS", extras)
-        report, end = None, time.time() + 300
+        report, end = None, time.time() + 420
         while time.time() < end:
             time.sleep(0.7)
             try:
@@ -145,8 +162,8 @@ class Device:
                 return report
         report = report or {"steps": []}
         last = report["steps"][-1]["name"] if report["steps"] else "开始"
-        report["steps"].append({"suite": "准备", "name": "跑完全部", "result": "失败", "detail": f"5 分钟没有跑完，停在“{last}”之后", "ms": 0})
-        return {"ms": 300_000, **report}
+        report["steps"].append({"suite": "准备", "name": "跑完全部", "result": "失败", "detail": f"7 分钟没有跑完，停在“{last}”之后", "ms": 0})
+        return {"ms": 420_000, **report}
 
 
 def width(s):
@@ -158,6 +175,7 @@ def main():
     p.add_argument("groups", nargs="*")
     p.add_argument("-s", "--serial", action="append")
     p.add_argument("--background", action="store_true")
+    p.add_argument("--basic", action="store_true")
     p.add_argument("--wait", type=int, default=2)
     p.add_argument("--edge", action="store_true")
     p.add_argument("--no-build", action="store_true")
@@ -176,7 +194,7 @@ def main():
         sys.exit("没有连接手机或模拟器")
     devices = [Device(s) for s in serials]
     for d in devices:
-        d.patience = a.wait
+        d.patience, d.basic = a.wait, a.basic
 
     def one(device):
         try:

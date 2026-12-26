@@ -21,12 +21,11 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import dev.freehands.access.HandsService
-import dev.freehands.shell.ShellLink
 
 /**
  * Light running around the edge of the phone's screen for as long as
- * Freehands works on it. Touches go through it. With the helper on, it is in
- * no screenshot and not in the video the model sees.
+ * Freehands works on it. Touches go through it. It is in no screenshot and not
+ * in the video the model sees; [Veil] sees to that.
  */
 object Glow {
     private const val LINGER_MS = 1200L
@@ -110,8 +109,7 @@ object Glow {
 
         override fun surfaceCreated(holder: SurfaceHolder) {
             pen.post {
-                // Before the first light is drawn, so no capture ever has it.
-                if (!inCaptures) runCatching { ShellLink.service.value?.keepOutOfCaptures(surfaceControl) }.onFailure { Log.w("Freehands", "glow in captures", it) }
+                Veil.cover(this)  // before the first light is drawn, so no capture ever has it
                 synchronized(lock) {
                     if (!holder.surface.isValid) return@post
                     renderer?.destroy()
@@ -125,6 +123,7 @@ object Glow {
 
         /** The surface goes when this returns, so nothing may still be drawing on it. */
         override fun surfaceDestroyed(holder: SurfaceHolder) = synchronized(lock) {
+            Veil.uncover(this)
             renderer?.stop()
             renderer?.destroy()
             renderer = null

@@ -28,7 +28,7 @@ enum class LiveState(val title: String) { OFF("未开启"), CONNECTING("正在�
 class LiveSession private constructor(private val context: Context, private val speak: Boolean) {
     private val loop = Handler(HandlerThread("freehands-live").apply { start() }.looper)
     private val hands = Executors.newSingleThreadExecutor()
-    private val ear = Ear({ loop.post(::userStarts) }, { loop.post(::userEnds) })
+    private val ear = Ear({ loop.post(::userStarts) }, { loop.post(::userEnds) }, { loop.post { if (talking) feed?.again() } })
     private var peer: Peer? = null
     private var feed: ScreenFeed? = null
     private var ready = false
@@ -65,7 +65,10 @@ class LiveSession private constructor(private val context: Context, private val 
         if (over) return
         state.value = LiveState.CONNECTING
         val key = LiveKey.read(context) ?: return end("还没有填写 API Key")
-        if (ShellLink.service.value == null) return end("实时模式需要先开启增强权限")
+        if (ShellLink.service.value == null) {
+            if (!Recording.on) return end("看不到屏幕：没有增强权限，也没有允许录屏")
+            if (HandsService.service.value == null) return end("不能操作手机：请先开启基础权限")
+        }
         var next: Peer? = null
         val problem = runCatching {
             next = Peer(context, { samples, rate, echo -> ear.hear(samples, rate, echo) }, { loop.post { on(it) } }, { why -> loop.post { if (next === peer) dropped(why) } })
@@ -109,6 +112,7 @@ class LiveSession private constructor(private val context: Context, private val 
         turn++
         ear.reset()
         closePeer()
+        if (Recording.on) { Recording.end(); Hands.stayAwake(5_000) }
         hands.shutdown()
         state.value = LiveState.OFF
         hearing.value = false
@@ -187,8 +191,8 @@ class LiveSession private constructor(private val context: Context, private val 
      */
     private fun look(then: () -> Unit) {
         val mine = turn
-        feed?.on = true
-        loop.postDelayed({ if (mine == turn && ready) then() }, SEE_MS)
+        val feed = feed ?: return
+        feed.look { loop.postDelayed({ if (mine == turn && ready) then() }, SEE_MS) }
     }
 
     /** The commit is what shows the model the present screen. */
@@ -212,6 +216,7 @@ class LiveSession private constructor(private val context: Context, private val 
     private fun respond(text: String?, screen: String?) {
         val peer = peer ?: return
         committed = null
+        if (feed?.hidden == true) peer.send(Qwen.text(HIDDEN))
         if (screen != null) peer.send(Qwen.text(screen))
         if (text != null) peer.send(Qwen.text(text))
         peer.send(Qwen.respond())
@@ -238,7 +243,7 @@ class LiveSession private constructor(private val context: Context, private val 
             "session.created" -> peer?.send(Qwen.session(speak, if (resumed) lines.value.takeLast(8).joinToString("\n") else ""))
             "session.updated" -> if (!ready) {
                 val peer = peer ?: return
-                feed = ScreenFeed(context, peer.eglContext, peer.screen).also { if (!it.start()) return end("拿不到屏幕画面") }
+                feed = ScreenFeed(context, peer.eglContext, peer.screen) { why -> loop.post { end(why) } }.also { if (!it.start()) return end("拿不到屏幕画面") }
                 ready = true
                 tries = 0
                 state.value = LiveState.LISTENING
@@ -246,6 +251,7 @@ class LiveSession private constructor(private val context: Context, private val 
                 worn = false
                 if (!renewing) note("已连接")
                 renewing = false
+                lingerAwake()
                 idle()
                 waiting?.let { text -> waiting = null; look { begin(text) } }
             }
@@ -334,8 +340,14 @@ class LiveSession private constructor(private val context: Context, private val 
         feed?.on = false
         usedAt = SystemClock.uptimeMillis()
         state.value = LiveState.LISTENING
+        lingerAwake()
         val mine = turn
         if (worn || heavy > HEAVY) loop.postDelayed({ if (mine == turn && ready) renew() }, 1500)
+    }
+
+    /** A lock ends the system's recording, and with it the session. So the screen waits a while for the next sentence. */
+    private fun lingerAwake() {
+        if (Recording.on) Hands.stayAwake(LINGER_MS)
     }
 
     /** A new connection in a quiet moment, with the last lines of the talk carried over. */
@@ -390,7 +402,7 @@ class LiveSession private constructor(private val context: Context, private val 
             note("等你确认：$why")
             val yes = Consent.ask(why, line)
             if (mine != turn) return false to "用户打断了"
-            if (!yes) { refused = true; return false to "用户没有同意，不要重试" }
+            if (!yes) { refused = true; return false to "用户没有同意，所以没有执行，什么都没有发生。不要重试，如实告诉用户没有做" }
             outcome = Hands.run(line, confirmed = true)
             if (outcome.ok) return true to "用户已经在手机上同意，操作已执行"
         }
@@ -429,6 +441,8 @@ class LiveSession private constructor(private val context: Context, private val 
         private const val FLIGHT_MS = 150L
         private const val COMMIT_MS = 1500L
         private const val CLEAR_MS = 90_000L
+        private const val HIDDEN = "（手机附带的资料）系统不让这一页的画面被看到，所以是黑的。控件列表仍然准确，请只按列表继续操作"
+        private const val LINGER_MS = 3 * 60_000L
 
         /** Every answer pays again for all that was seen before; past this, a fresh connection is cheaper. */
         private const val HEAVY = 8_000

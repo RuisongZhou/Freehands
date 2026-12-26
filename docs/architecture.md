@@ -58,4 +58,6 @@ flowchart TD
 - **`ACCESS_COMPUTER_CONTROL`**：Android 17 源码的 Shell 清单里声明了它，模拟器上没有授予，小米 14（澎湃 OS 4）上授予了。
 - **自己画的 Surface**：用 `lockHardwareCanvas` 时，窗口拆除后渲染线程可能还在用它，Android 17 模拟器上会崩溃。光圈改用自己的 `HardwareRenderer`，在 `surfaceDestroyed` 里先停掉再放手。
 - **让窗口不进截图**：系统只允许对 Surface 这样标记，拿不到普通窗口自己的 Surface。悬浮条的控件留在窗口里接收触控，画面另画到一个标记过的 `SurfaceView` 上。
+- **按住不动的手势**：无障碍手势按住时完全不动，系统会当作立刻完成，长按不会触发。所以长按拖放在按住期间移动 1 像素。
+- **等悬浮层真的消失**：改了透明度后，系统何时生效并不固定，要用 `addTransactionCommittedListener` 等确认，并且只认本轮的确认。
 - **触控让路**：给窗口加上"不接收触控"后要等系统生效。生效后它会从无障碍窗口列表里消失，以此为准。

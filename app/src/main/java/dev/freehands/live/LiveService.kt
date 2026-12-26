@@ -1,6 +1,7 @@
 package dev.freehands.live
 
 import android.app.Notification
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,6 +12,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.IBinder
+import android.os.PowerManager
 import dev.freehands.R
 import dev.freehands.control.Hands
 import dev.freehands.ui.MainActivity
@@ -37,10 +39,14 @@ class LiveService : Service() {
         }
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "实时模式", NotificationManager.IMPORTANCE_LOW))
-        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        val consent = intent?.getParcelableExtra(SCREEN, Intent::class.java)
+        // The type has to be there before the recording begins, and for as long as it lasts.
+        val recording = if (consent != null || Recording.on) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or recording)
         when (intent?.action) {
             START -> {
                 LiveSession.onEnd = { stopSelf() }
+                if (consent != null && LiveSession.state.value == LiveState.OFF) Recording.begin(this, consent, ::recordingEnded)
                 LiveSession.start(this, intent.getBooleanExtra(SPEAK, true))
             }
             else -> if (LiveSession.state.value == LiveState.OFF) stopSelf()
@@ -54,6 +60,12 @@ class LiveService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    /** Ended by the system, or by the user in the status bar: that is a stop as well. */
+    private fun recordingEnded() {
+        val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked || !getSystemService(PowerManager::class.java).isInteractive
+        if (locked) LiveSession.stop("手机锁屏，系统结束了录屏。解锁后请再点“开始”") else Hands.stop("录屏已停止")
     }
 
     override fun onDestroy() {
@@ -90,10 +102,14 @@ class LiveService : Service() {
         private const val TELL = "tell"
         private const val TEXT = "text"
         private const val SPEAK = "speak"
+        private const val SCREEN = "screen"
 
-        /** Needs the microphone permission, and Freehands on the screen: Android lets no app start this unseen. */
-        fun start(context: Context, speak: Boolean = true) {
-            context.startForegroundService(Intent(context, LiveService::class.java).setAction(START).putExtra(SPEAK, speak))
+        /**
+         * Needs the microphone permission, and Freehands on the screen: Android lets no app start this unseen.
+         * Without the shell helper also `consent`, the answer to [Recording.ask].
+         */
+        fun start(context: Context, speak: Boolean = true, consent: Intent? = null) {
+            context.startForegroundService(Intent(context, LiveService::class.java).setAction(START).putExtra(SPEAK, speak).putExtra(SCREEN, consent))
         }
     }
 }

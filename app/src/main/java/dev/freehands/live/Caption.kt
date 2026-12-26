@@ -41,8 +41,7 @@ import android.widget.TextView
 import dev.freehands.R
 import dev.freehands.access.HandsService
 import dev.freehands.control.Hands
-import dev.freehands.draw.Glow
-import dev.freehands.shell.ShellLink
+import dev.freehands.draw.Veil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -328,10 +327,8 @@ object Caption {
         }
 
         override fun surfaceCreated(holder: SurfaceHolder) {
-            val control = surface.surfaceControl
             thread(name = "freehands-caption") {
-                // Nothing is painted before this, so no picture ever has it.
-                if (!Glow.inCaptures) runCatching { ShellLink.service.value?.keepOutOfCaptures(control) }.onFailure { Log.w("Freehands", "caption in captures", it) }
+                Veil.cover(surface)  // nothing is painted before this, so no picture ever has it
                 post { hidden = true; paint() }
             }
         }
@@ -340,6 +337,7 @@ object Caption {
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             hidden = false
+            Veil.uncover(surface)
         }
 
         private fun put(view: TextView, text: String) {
