@@ -82,6 +82,36 @@ internal fun controlsPage(activity: Activity): View = activity.column {
     button("横屏") { activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
 }
 
+/**
+ * Like the system's settings: a page longer than the screen, of rows with a title, a line below it, and a switch at
+ * the end that has no name and cannot be pressed itself. And a button that greys out once there is no more to add.
+ */
+internal fun rowsPage(activity: Activity): View = android.widget.ScrollView(activity).apply {
+    addView(activity.column {
+        fun words(text: String, size: Float) = TextView(activity).apply { this.text = text; textSize = size }
+        fun row(name: String, about: String, on: Boolean?) = addView(LinearLayout(activity).apply {
+            setPadding(0, 40, 0, 40)
+            addView(activity.column { addView(words(name, 18f)); addView(words(about, 13f)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            val switch = on?.let { Switch(activity).apply { isChecked = it; isClickable = false; isFocusable = false }.also(::addView) }
+            setOnClickListener { switch?.toggle(); State.values["row $name"] = switch?.isChecked?.toString() ?: "pressed" }
+        })
+        addView(words("长页", 24f))
+        var more = 0
+        button("加一档") { it.isEnabled = ++more < 3; State.values["more"] = "$more" }
+        // As beside the field of a texting app: once there is something to send, the button comes to lie over an icon without a name.
+        val over = Button(activity).apply { text = "寄出"; isAllCaps = false; visibility = View.INVISIBLE; setOnClickListener { State.add("over") } }
+        button("写好了") { over.visibility = View.VISIBLE }
+        addView(FrameLayout(activity).apply {
+            addView(android.widget.ImageView(activity).apply { setBackgroundColor(Color.LTGRAY); setOnClickListener { State.add("under") } }, FrameLayout.LayoutParams(300, 150))
+            addView(over, FrameLayout.LayoutParams(300, 150))
+        })
+        row("夜间免打扰", "晚上不响铃", false)
+        row("锁屏显示", "显示所有通知", true)
+        repeat(30) { row("项目 ${it + 1}", "说明 ${it + 1}", null) }
+        row("最后的开关", "在这一页的最下面", true)
+    })
+}
+
 private fun Context.slider(name: String, max: Int, onUser: (Int, SeekBar) -> Unit) = SeekBar(this).apply {
     contentDescription = name
     this.max = max

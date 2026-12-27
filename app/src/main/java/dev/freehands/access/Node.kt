@@ -25,6 +25,14 @@ data class Node(
     /** Its place in the reading, and that of the last thing inside it. What comes later in a window lies on top. */
     val at: Int = 0,
     val end: Int = at,
+    /** The box it is pressed with, by its place in the reading: a title and the line below it are one row. */
+    val box: Int = -1,
+    /** Greyed out: a finger on it does nothing. */
+    val dead: Boolean = false,
+    /** Where a slider stands, in percent. */
+    val level: Int? = null,
+    /** Of a field: the label is what stands in it, not what it is called. */
+    val filled: Boolean = false,
 ) {
     val centerX get() = (left + right) / 2
     val centerY get() = (top + bottom) / 2
@@ -95,7 +103,7 @@ object Nodes {
      */
     fun listed(nodes: List<Node>): List<Node> {
         val real = nodes.filter { minOf(it.right - it.left, it.bottom - it.top) >= THIN }
-        val named = real.filter { n -> n.label.isNotEmpty() || n.password || n.editable && real.none { it.label.isNotEmpty() && twins(it, n) } }
+        val named = real.filter { n -> n.label.isNotEmpty() || n.password || n.level != null || n.editable && real.none { it.label.isNotEmpty() && twins(it, n) } }
         val once = named.groupBy { it.window to it.label }.values.flatMap { same ->
             if (same[0].label.isEmpty()) same
             else same.filterIndexed { i, a -> same.withIndex().none { (j, b) -> j != i && inside(a, b) && (b.area > a.area || better(b, j, a, i)) } }
@@ -104,14 +112,38 @@ object Nodes {
         val icons = bare.filterIndexed { i, a -> bare.withIndex().none { (j, b) -> j != i && b.window == a.window && inside(b, a) && (b.area < a.area || j > i) } }
         // The words on a button are often not what is pressable, the box around them is. A box with many labels is a page.
         val boxes = nodes.filter { box -> box.clickable && box.end > box.at && named.count { it.within(box) } <= FEW }
-        return (once + icons).map { n -> if (n.clickable || boxes.none { n.within(it) }) n else n.copy(clickable = true) }
+        val list = (once + icons).map { n -> if (n.clickable) n else boxes.filter { n.within(it) }.minByOrNull { it.area }?.let { n.copy(clickable = true, box = it.at) } ?: n }
             .sortedWith(compareBy({ it.window }, { it.at }))
+        // The switch at the end of a row has no name and is not pressable itself; whether it is on belongs to the name of the row.
+        val states = HashMap<Pair<Int, Int>, Boolean>()
+        for (c in nodes) if (c.on != null && c.label.isEmpty() && !c.clickable) boxes.filter { c.within(it) }.minByOrNull { it.area }?.let { states[it.window to it.at] = c.on }
+        for (box in boxes) if (box.on != null && box.label.isEmpty()) states.putIfAbsent(box.window to box.at, box.on)
+        val greyed = nodes.filter { it.dead && it.clickable }.map { it.window to it.at }.toSet()
+        if (states.isEmpty() && greyed.isEmpty()) return list
+        return list.map { n ->
+            val at = n.window to if (n.box >= 0) n.box else n.at
+            val on = if (n.on == null && n.label.isNotEmpty()) states.remove(at) else null
+            if (on != null || at in greyed && !n.dead) n.copy(on = on ?: n.on, dead = n.dead || at in greyed) else n
+        }
     }
+
+    /** A title and what stands beside or below it in the same box are one row: the place of its name in the list, and those of the rest. */
+    fun rows(list: List<Node>): Map<Int, List<Int>> =
+        list.indices.filter { list[it].let { n -> n.box >= 0 && !n.editable && n.label.isNotEmpty() } }.groupBy { list[it].window to list[it].box }.values
+            .filter { row -> row.size > 1 && row.drop(1).all { list[it].on == null } }
+            .associate { row ->
+                val name = row.firstOrNull { list[it].label.length > 1 } ?: row[0]  // the letter in a circle beside a contact is not its name
+                name to row - name
+            }
 
     /** The list as the model reads it, with places as in [Relative]. Too long, it loses plain text first, then whatever comes last, and says so. */
     fun describe(list: List<Node>, width: Int, height: Int, limit: Int = 5000): String {
         val drops = list.filter { it.role == "Spinner" }
+        val rows = rows(list)
+        val rest = rows.mapValues { (_, others) -> others.joinToString("｜", "（", "）") { list[it].label.replace('\n', ' ').take(60) } }
+        val told = rows.values.flatten().toSet()
         val lines = list.mapIndexed { i, n ->
+            if (i in told) return@mapIndexed ""
             // Closed, a drop-down holds the choice made as one more thing to press, and says of it that it is off.
             val chosen = drops.any { n.within(it) }
             val kind = if (n.editable) "输入框" else if (chosen) "下拉框现在的选择" else if (n.role == "Spinner") "下拉框" else if (n.clickable) "可点" else "文字"
@@ -120,8 +152,8 @@ object Nodes {
                 chosen || n.on == null -> ""
                 n.role in PICKS -> if (n.on) " 已选中" else " 未选"
                 else -> if (n.on) " 已开" else " 已关"
-            } + if (n.selected && n.on == null) " 已选中" else ""
-            "#${i + 1} $kind \"$label\" (${Relative.of(n.centerX, width)},${Relative.of(n.centerY, height)})$state\n"
+            } + (if (n.selected && n.on == null) " 已选中" else "") + (n.level?.let { " 滑块在 $it%" } ?: "") + if (n.dead && (n.clickable || n.level != null)) " 灰色，现在点不了" else ""
+            "#${i + 1} $kind \"$label\"${rest[i].orEmpty()} (${Relative.of(n.centerX, width)},${Relative.of(n.centerY, height)})$state\n"
         }
         var size = lines.sumOf { it.length }
         val out = HashSet<Int>()
@@ -135,16 +167,24 @@ object Nodes {
     const val UNCHANGED = "控件没有变化"
 
     /** What a step did to the screen, in words: the best sign of whether it worked. */
-    fun change(before: List<Node>, after: List<Node>): String {
+    fun change(before: List<Node>, after: List<Node>, page: String? = null): String {
         val (a, b) = names(before) to names(after)
         val turned = after.filter { n -> n.on != null && n.label.isNotEmpty() && before.any { it.label == n.label && it.on != null && it.on != n.on } }
-            .map { "${it.label.take(16)}：${if (it.on == true) "关→开" else "开→关"}" }
+            .map { "${it.label.take(16)}：${if (it.on == true) "关→开" else "开→关"}" } +
+            after.mapNotNull { n -> n.level?.let { now -> before.firstOrNull { it.level != null && it.label == n.label && it.level != now }?.let { "${n.label.take(16).ifEmpty { "滑块" }}：${it.level}%→$now%" } } } +
+            after.filter { n -> n.dead && n.clickable && n.label.isNotEmpty() && before.any { it.label == n.label && it.clickable && !it.dead } }.map { "${it.label.take(16)}：变灰了，不能再点" }
         fun few(what: String, all: Set<String>) = if (all.isEmpty()) null else "$what：${all.take(6).joinToString("、")}${if (all.size > 6) "等" else ""}"
         return when {
             a == b && turned.isEmpty() -> UNCHANGED
-            turned(before, after) -> "换了一页"
+            turned(before, after) -> "换了一页" + ((title(after) ?: page)?.let { "：$it" } ?: "")
             else -> (turned + listOfNotNull(few("不见了", a - b), few("新出现", b - a))).joinToString("；")
         }
+    }
+
+    /** What a page calls itself: the first words near its top that are no button. */
+    fun title(all: List<Node>): String? {
+        val floor = all.maxOfOrNull { it.bottom } ?: return null
+        return all.firstOrNull { it.label.length in 2..24 && !it.clickable && !it.editable && it.top < floor / 4 }?.label?.replace('\n', ' ')
     }
 
     private fun names(all: List<Node>) = all.map { it.label.replace('\n', ' ').take(16) }.filter { it.isNotEmpty() }.toSet()
@@ -193,7 +233,7 @@ object Nodes {
     private val DIGITS = Regex("\\d+")
 
     fun words(all: List<Node>, exact: Boolean = false) =
-        all.filter { it.label.isNotEmpty() }.map { Triple(if (exact) it.label else it.label.replace(DIGITS, "0"), it.on, it.selected) }.toSet()
+        all.filter { it.label.isNotEmpty() }.map { listOf(if (exact) it.label else it.label.replace(DIGITS, "0"), it.on, it.selected, it.dead) }.toSet()
 
     /** Whether the screen says the same, apart from numbers: a clock or a count going on is not another page. `exact`: numbers too. */
     fun same(before: List<Node>, after: List<Node>, exact: Boolean = false): Boolean {

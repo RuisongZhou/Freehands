@@ -19,6 +19,8 @@ sealed interface Action {
     data class Type(val text: String, val element: Int? = null) : Action
     data class Press(val key: Key) : Action
     data class Open(val app: String) : Action
+    /** The whole page from top to bottom, also what is off the screen. */
+    data object ReadPage : Action
     data class OpenLink(val url: String) : Action
     data class Wait(val ms: Int) : Action
     data class WaitFor(val text: String, val ms: Int) : Action
@@ -112,6 +114,7 @@ object ActionParser {
         "type" -> if (a.isRef) a.ref().let { Action.Type(a.str(MAX_TYPE), it) } else Action.Type(a.str(MAX_TYPE))
         "press" -> Action.Press(a.word<Key>("不认识的按键"))
         "open" -> a.str(2000).let { if (LINK.containsMatchIn(it)) Action.OpenLink(it) else Action.Open(it) }
+        "list" -> Action.ReadPage
         "wait" -> if (a.isStr) Action.WaitFor(a.str(200), a.numOr(5000).coerceAtMost(30_000)) else Action.Wait(a.num().coerceAtMost(MAX_WAIT))
         "inspect" -> Action.Inspect(a.area())
         "copy" -> Action.CopyImage(a.area())

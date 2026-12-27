@@ -164,6 +164,28 @@ class TargetTest {
             .forEach { assertNull(it, SafetyRules.reason(listOf(button(it)))) }
     }
 
+    @Test fun aRowIsOneThing() {
+        fun row(at: Int, title: String, about: String, on: Boolean?, dead: Boolean = false) = listOf(
+            Node("", "LinearLayout", 0, at * 100, 1000, at * 100 + 90, clickable = true, at = at, end = at + 3, dead = dead),
+            Node(title, "TextView", 40, at * 100, 400, at * 100 + 40, at = at + 1), Node(about, "TextView", 40, at * 100 + 45, 400, at * 100 + 85, at = at + 2),
+            Node("", "Switch", 900, at * 100, 980, at * 100 + 90, on = on, at = at + 3),
+        )
+        val list = Nodes.listed(row(0, "免打扰", "晚上不响铃", false) + row(4, "锁屏显示", "所有通知", true) + row(8, "热点", "", null, dead = true))
+        val said = Nodes.describe(list, 1000, 2000).lines()
+        assertTrue(said[0], said[0].startsWith("#1 可点 \"免打扰\"（晚上不响铃）") && said[0].endsWith("已关"))
+        assertTrue(said[1], "锁屏显示" in said[1] && said[1].endsWith("已开"))
+        assertTrue(said[2], "热点" in said[2] && said[2].endsWith("灰色，现在点不了"))
+        assertEquals(mapOf(0 to listOf(1), 2 to listOf(3)), Nodes.rows(list))
+        assertEquals("免打扰：关→开", Nodes.change(list, Nodes.listed(row(0, "免打扰", "晚上不响铃", true) + row(4, "锁屏显示", "所有通知", true) + row(8, "热点", "", null, dead = true))))
+    }
+
+    @Test fun aRowThatSpeaksOfSendingSendsNothing() {
+        val draft = Node("要发送给小王的草稿信息，内容为：我到了。时间为：11 分钟。", "View", 0, 0, 900, 100, clickable = true)
+        assertNull(SafetyRules.reason(listOf(draft)))
+        assertNotNull(SafetyRules.reason(listOf(draft.copy(role = "Button"))))
+        assertNotNull("money is announced however long the words", SafetyRules.reason(listOf(draft.copy(label = "确认支付 38 元，使用尾号 1234 的储蓄卡，开启免密"))))
+    }
+
     @Test fun textOnAButtonIsReadToo() {
         val under = listOf(Node("", "ImageView", 0, 0, 20, 20), Node("¥38 去支付", "TextView", 0, 0, 90, 30), button("", w = 200))
         assertNotNull(SafetyRules.reason(under))

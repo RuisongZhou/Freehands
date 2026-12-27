@@ -75,6 +75,8 @@ object Hands {
     private const val READY_MS = 2000L
     private const val REACT_MS = 1200L
     private const val LATE_MS = 800L
+    private const val TURN_MS = 1000L
+    private const val MAX_PAGES = 15
     private const val MAX_AWAKE_MS = 30 * 60_000L
     private const val FRONT_AWAKE_MS = 60_000L
     private lateinit var context: Context
@@ -150,6 +152,11 @@ object Hands {
         return Nodes.listed(nodes).also { tables[displayId] = it }
     }
 
+    /** The bar under a film or a song creeps on by itself: that is no answer to a tap. */
+    private fun alike(a: List<Node>, b: List<Node>) = a.size == b.size && a.indices.all { i ->
+        a[i] == b[i] || a[i].level != null && b[i].level != null && kotlin.math.abs(a[i].level!! - b[i].level!!) <= 3 && a[i].copy(level = null) == b[i].copy(level = null)
+    }
+
     /**
      * Whether anything on the screen has changed since [elements] last read
      * it. An app may answer a touch late, so a "no" takes its time. Pictures
@@ -159,7 +166,7 @@ object Hands {
         val before = reads[displayId]?.nodes ?: return true
         val until = SystemClock.uptimeMillis() + REACT_MS
         while (alive()) {
-            if ((nodes(displayId) ?: return true) != before || seen()) return true
+            if (!alike(nodes(displayId) ?: return true, before) || seen()) return true
             if (SystemClock.uptimeMillis() > until) return false
             SystemClock.sleep(50)
         }
@@ -184,7 +191,7 @@ object Hands {
     }
 
     /** What apps offer to be called directly; none without the helper. Blocking. */
-    fun functions(): List<Functions.Function> = shell?.let { Functions.of(context, it) }.orEmpty()
+    fun functions(): List<Functions.Function> = Direct.all + shell?.let { Functions.of(context, it) }.orEmpty()
 
     /** A screen of its own for a task, shaped like the phone's; enhanced tier only. */
     fun openBackgroundDisplay(): Int? {
@@ -282,7 +289,7 @@ object Hands {
             is Action.OpenLink -> return view(action.url, "", display, shell?.service, access)
             is Action.Web -> return Web.run(action, display, confirmed, { epoch.get() == mine }) { browser(display, shell?.service) }
             is Action.Media -> return media(action, shell?.service)
-            is Action.Call -> return call(action, confirmed, shell)
+            is Action.Call -> return call(action, confirmed, shell, access)
             is Action.Say -> return if (Speech.say(context, action.text)) Outcome(true, "系统朗读") else Outcome(false, detail = "手机没有可用的朗读引擎")
             is Action.PhotoOpen -> {
                 val photo = Photos.latest(context) ?: return Outcome(false, detail = "Freehands 还没有保存过图片")
@@ -299,6 +306,7 @@ object Hands {
         }
         val size = size(display) ?: return Outcome(false, detail = "屏幕不存在或已关闭")
         if (action is Action.WaitFor) return waitFor(action, display, access)
+        if (action is Action.ReadPage) return readPage(display, access)
         val touches = action is Action.Scroll || action is Action.Pinch || action is Action.Tap || action is Action.TapText || action is Action.LongPress || action is Action.Swipe ||
             action is Action.DoubleTap || action is Action.Drag || action is Action.TapElement || action is Action.Type && action.element != null
         // Only what the finger is meant for has to rest: a page with a ticker or a moving map never does.
@@ -314,6 +322,10 @@ object Hands {
             val until = SystemClock.uptimeMillis() + LATE_MS
             while (nodes != null && Nodes.find(nodes, action.text) == Nodes.Match.None && access.alive() && SystemClock.uptimeMillis() < until) {
                 nodes = still(display, access, STILL_MS, of = aim)
+            }
+            if (quick && nodes != null && Nodes.find(nodes, action.text) == Nodes.Match.None) {
+                val told = Told()
+                nodes = seek(display, action.text, access, told) ?: return Outcome(false, detail = "没找到“${action.text}”", data = if (told.size > 3) "这一页从头到尾：\n$told" else null)
             }
         }
         return when (action) {
@@ -359,7 +371,7 @@ object Hands {
                     val until = SystemClock.uptimeMillis() + 1500
                     while (access!!.service.focusedNode(display) == null && SystemClock.uptimeMillis() < until) SystemClock.sleep(30)
                 }
-                type(display, action.text, nodes(display), shell, access)
+                replace(display, action.text, shell, access)
             }
             is Action.Press -> key(display, action.key, nodes, confirmed, shell, access)
             else -> error("handled above")
@@ -394,6 +406,92 @@ object Hands {
         return last  // at the limit something keeps moving, a video or a ticker
     }
 
+    /** The next page of a list, once it is at rest. Null at the end. */
+    private fun turn(display: Int, access: Hand, down: Boolean): List<Node>? {
+        val before = nodes(display) ?: return null
+        when (access.service.turn(display, down)) {
+            true -> Unit
+            false -> return null
+            // It does not say so, but a finger may still move it.
+            null -> { val size = size(display) ?: return null; swipe(display, scroll(Action.Scroll(if (down) Direction.DOWN else Direction.UP), size, access.service.keyboardTop(display), far = true), null, access) }
+        }
+        if (!access.alive()) return null
+        val until = SystemClock.uptimeMillis() + TURN_MS
+        var last = before
+        while (access.alive() && SystemClock.uptimeMillis() < until) {
+            SystemClock.sleep(60)
+            val next = nodes(display) ?: return null
+            if (next == last && next != before) return next
+            last = next
+        }
+        return last.takeIf { it != before }
+    }
+
+    /**
+     * Looks for a label off the screen: down to the end, then up. The very
+     * label counts first; one that only contains it is gone back to when
+     * there was no better one.
+     */
+    private fun seek(display: Int, text: String, access: Hand, told: Told): List<Node>? {
+        nodes(display)?.let(told::add)
+        if (!access.service.scrolls(display)) return null  // swiping to be sure took four seconds a time
+        fun exact(all: List<Node>) = all.any { it.label.equals(text.trim(), ignoreCase = true) }
+        for (down in listOf(true, false)) {
+            var since = -1  // pages since one that contains it
+            for (i in 0 until MAX_PAGES) {
+                val now = turn(display, access, down) ?: break
+                told.add(now)
+                if (exact(now)) return still(display, access, STILL_MS) { all -> (Nodes.find(all, text) as? Nodes.Match.One)?.node?.let(::place) }
+                if (since >= 0) since++ else if (Nodes.find(now, text) != Nodes.Match.None) since = 0
+            }
+            if (since >= 0) {
+                repeat(since) { turn(display, access, !down) }
+                return nodes(display)
+            }
+        }
+        return null
+    }
+
+    /** A page read bit by bit. A row at the edge of the screen is seen in parts first, and whole after the next turn. */
+    private class Told {
+        private class Row(val kind: String, val name: String, var about: String, var state: String)
+        private val rows = ArrayList<Row>()
+        val size get() = rows.size
+
+        fun add(page: List<Node>) {
+            val all = Nodes.listed(page)
+            val row = Nodes.rows(all)
+            val parts = row.values.flatten().toSet()
+            for ((i, n) in all.withIndex()) {
+                if (i in parts || n.label.isEmpty() || n.password) continue
+                val kind = if (n.editable) "输入框" else if (n.clickable) "可点" else "文字"
+                val name = n.label.replace('\n', ' ').take(80)
+                val about = row[i].orEmpty().joinToString("｜") { all[it].label.replace('\n', ' ').take(60) }
+                val state = when (n.on) { true -> " 已开"; false -> " 已关"; null -> "" }
+                if (about.isEmpty() && rows.any { it.about == name }) continue  // the lower half of a row told before
+                val same = rows.firstOrNull { it.kind == kind && it.name == name && (it.about == about || it.about.isEmpty() || about.isEmpty()) }
+                if (same == null) rows += Row(kind, name, about, state)
+                else { if (about.isNotEmpty()) same.about = about; if (state.isNotEmpty()) same.state = state }
+            }
+        }
+
+        override fun toString() = rows.joinToString("\n") { "${it.kind} \"${it.name}\"${if (it.about.isEmpty()) "" else "（${it.about}）"}${it.state}" }
+    }
+
+    private fun readPage(display: Int, access: Hand?): Outcome {
+        if (access == null) return Outcome(false, detail = "读整页需要无障碍服务")
+        for (i in 0 until MAX_PAGES) turn(display, access, false) ?: break
+        val told = Told()
+        var now = nodes(display).orEmpty()
+        var whole = false
+        for (i in 0 until MAX_PAGES) {
+            told.add(now)
+            now = turn(display, access, true) ?: run { whole = true; null } ?: break
+        }
+        if (!access.alive()) return Outcome(false, detail = "已停止")
+        return Outcome(true, "读整页", data = "$told" + if (whole) "\n（整页就是这些）" else "\n（后面还有，没有读完）")
+    }
+
     private fun place(n: Node) = listOf(n.left, n.top, n.right, n.bottom)
 
     private fun outside(size: IntArray, vararg points: Pair<Int, Int>): Outcome? =
@@ -406,7 +504,9 @@ object Hands {
     }
 
     /** What the list calls this number; null when it has no name. */
-    fun label(n: Int, display: Int): String? = tables[display]?.getOrNull(n - 1)?.label?.ifEmpty { null }
+    fun label(n: Int, display: Int): String? = element(n, display)?.label?.ifEmpty { null }
+
+    fun element(n: Int, display: Int): Node? = tables[display]?.getOrNull(n - 1)
 
     /** The element that had this number, where it is now. Another one in its place is not it. */
     private fun numbered(n: Int, display: Int, nodes: List<Node>?): Node? {
@@ -422,7 +522,9 @@ object Hands {
      * nothing. That click is for what lies under something else.
      */
     private fun tapNode(node: Node, nodes: List<Node>, d: Int, size: IntArray, confirmed: Boolean, shell: Helper?, access: Hand?): Outcome {
-        val at = Nodes.spot(nodes, node, size[0], size[1])
+        // An icon without a name under a button of the same size, as in a texting app: whoever names it means what is to be seen there.
+        val over = if (node.label.isEmpty()) Nodes.covering(nodes, node, node.centerX, node.centerY)?.takeIf { it.window == node.window && it.clickable && it.area < node.area * 3 / 2 } else null
+        val at = if (over != null) node.centerX to node.centerY else Nodes.spot(nodes, node, size[0], size[1])
         val (x, y) = at ?: (node.centerX to node.centerY)
         ask(nodes, x, y, confirmed)?.let { return it }
         if (at != null) return press(d, x, y, 60, shell, access)
@@ -505,7 +607,20 @@ object Hands {
         )
     }
 
-    private fun call(a: Action.Call, confirmed: Boolean, shell: Helper?): Outcome {
+    private fun call(a: Action.Call, confirmed: Boolean, shell: Helper?, access: Hand?): Outcome {
+        if (a.app == Direct.SYSTEM) return runCatching {
+            val hand = access ?: error("无障碍服务没有打开")
+            val before = hand.service.window(Display.DEFAULT_DISPLAY)
+            Outcome(true, "系统功能", data = Direct.run(hand.service, a.function, JSONObject(a.parameters)) {
+                val until = SystemClock.uptimeMillis() + OPEN_MS
+                // The old page is gone a moment before the new one is there, and the new one a moment before its words.
+                fun there() = hand.service.window(Display.DEFAULT_DISPLAY).let { it != null && it != before } && nodes(Display.DEFAULT_DISPLAY).orEmpty().any { it.label.isNotEmpty() }
+                var there = there()
+                while (!there && hand.alive() && SystemClock.uptimeMillis() < until) { SystemClock.sleep(50); there = there() }
+                if (there) still(Display.DEFAULT_DISPLAY, hand, STILL_MS)
+                there
+            })
+        }.getOrElse { Outcome(false, "系统功能", if (it is android.content.ActivityNotFoundException) "这台手机没有能做这件事的应用" else it.message ?: it.javaClass.simpleName) }
         if (shell == null) return Outcome(false, detail = "直接调用应用的功能需要增强权限")
         if (!confirmed) {
             val app = runCatching { context.packageManager.run { getApplicationLabel(getApplicationInfo(a.app, 0)).toString() } }.getOrDefault(a.app)
@@ -535,12 +650,12 @@ object Hands {
      * means Back or Home. With a point, through that point: a list or a row
      * inside the page scrolls instead of the page.
      */
-    private fun scroll(a: Action.Scroll, size: IntArray, keyboardTop: Int?): Action.Swipe {
+    private fun scroll(a: Action.Scroll, size: IntArray, keyboardTop: Int?, far: Boolean = false): Action.Swipe {
         val w = size[0]
         val h = minOf(size[1], keyboardTop?.takeIf { it > size[1] / 4 } ?: size[1])
         val x = (a.x ?: (w / 2)).coerceIn(0, w - 1)
         val y = (a.y ?: (h / 2)).coerceIn(0, h - 1)
-        val dy = minOf(h / 5, y - h / 20, h * 19 / 20 - y).coerceAtLeast(h / 20)
+        val dy = minOf(if (far) h * 3 / 10 else h / 5, y - h / 20, h * 19 / 20 - y).coerceAtLeast(h / 20)
         return when (a.direction) {
             Direction.DOWN -> Action.Swipe(x, y + dy, x, y - dy, 400)
             Direction.UP -> Action.Swipe(x, y - dy, x, y + dy, 400)
@@ -561,6 +676,29 @@ object Hands {
                 d, 400, access.alive, floatArrayOf(x - from / 2, y, x - to / 2, y), floatArrayOf(x + from / 2, y, x + to / 2, y),
             ), "无障碍手势",
         )
+    }
+
+    /** What the field shows may be written otherwise than it was typed: 138 0000 1111. */
+    private fun plain(text: String) = text.filterNot { it.isWhitespace() || it in "-()+（）" }.lowercase()
+
+    /** The field then holds this text and nothing else. */
+    private fun replace(d: Int, text: String, shell: Helper?, access: Hand?): Outcome {
+        if (access == null) return type(d, text, nodes(d), shell, null)
+        if (nodes(d)?.any { it.focused && it.password } == true) return Outcome(false, detail = "这是密码框，请你自己输入")
+        fun reads(): Boolean {
+            val until = SystemClock.uptimeMillis() + 800
+            do {
+                if (plain(access.service.fieldText(d).orEmpty()) == plain(text)) return true
+                SystemClock.sleep(50)
+            } while (access.alive() && SystemClock.uptimeMillis() < until)
+            return false
+        }
+        if (access.alive() && access.service.replaceText(d, text) && reads()) return Outcome(true, "无障碍输入", "已读回确认")
+        // A field of its own making: with keys, over all that is selected.
+        if (shell == null || !access.alive()) return Outcome(false, "无障碍输入", "输入后没有读到这段文字")
+        access.service.selectAll(d)
+        if (!shell.service.text(shell.ticket, d, text)) return Outcome(false, "系统输入")
+        return if (access.service.fieldText(d) == null || reads()) Outcome(true, "系统输入") else Outcome(false, "系统输入", "输入后读到的是“${access.service.fieldText(d)?.take(40)}”")
     }
 
     private fun type(d: Int, text: String, nodes: List<Node>?, shell: Helper?, access: Hand?): Outcome {
@@ -653,7 +791,7 @@ object Hands {
     private fun open(app: String, display: Int, shell: IShellService?, access: Hand?, quick: Boolean): Outcome {
         val found = Apps.resolve(context, app)
         if (found.size != 1) {
-            return Outcome(false, detail = if (found.isEmpty()) "没找到应用“$app”" else "有多个应用匹配：${found.joinToString("、") { it.label }}")
+            return Outcome(false, data = if (found.isEmpty()) "手机上的应用：${Apps.names(context).joinToString("、").take(1200)}" else null, detail = if (found.isEmpty()) "没找到应用“$app”" else "有多个应用匹配：${found.joinToString("、") { it.label }}")
         }
         val target = found[0].packageName
         val before = access?.service?.front(display)

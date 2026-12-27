@@ -11,6 +11,7 @@ import dev.freehands.access.HandsService
 import dev.freehands.access.Node
 import dev.freehands.access.Nodes
 import dev.freehands.action.Relative
+import dev.freehands.control.Direct
 import dev.freehands.control.Functions
 import dev.freehands.control.Hands
 import dev.freehands.control.Tier
@@ -28,6 +29,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 enum class LiveState(val title: String) { OFF("未开启"), CONNECTING("正在连接"), LISTENING("在听"), WORKING("正在处理") }
 
@@ -320,18 +322,40 @@ class LiveSession private constructor(private val context: Context, private val 
         private val notes = ArrayList<String>()
         private var read = ""  // what the last step brought to read, such as a web page
         private var shown: List<Node> = emptyList()
+        /** What was seen on every page, wherever it was scrolled to. Without it the model went into the same page again and again. */
+        private val pages = LinkedHashMap<String, LinkedHashSet<String>>()
+        private var page = ""
+        private var arrived = true  // the last step led to another page
         private var last: Pair<String, List<Node>>? = null  // the last line done, and the screen before it
         private var seeing = false  // it asked for the picture: from then on it gets one each time
         private var refused = false
         private var announced: String? = null  // the last line cannot be taken back, and why
 
-        /** All of those, each with the screen it left. Whoever sees nothing come of it wants to press again: that is not left to the model. */
+        /** All of those, each with the screen it was pressed on. Whoever sees nothing come of it wants to press again: that is not left to the model. On another page the same word is another button: "delete", and then "delete" in the question that follows. */
         private val once = HashMap<String, List<Node>>()
         private var twice: String? = null
 
         /** Where it has been, and what it touched there. Without this it opened and closed a drop-down until it was stopped. */
         private val trail = ArrayDeque<Been>()
         private var circling = false
+        private var lost = false
+        private var rescues = 0
+        private val fails = HashMap<String, Int>()
+
+        /** Long numbers seen on the screens of this turn, and those the model was asked about. */
+        private val digits = LinkedHashSet<String>()
+        private val doubted = HashSet<String>()
+
+        /** Pages read from top to bottom, and what has been pressed on each: what one looks for may be behind the rest. */
+        private val finished = HashSet<String>()
+        private val opened = HashMap<String, MutableSet<String>>()
+        private val doors = HashMap<String, LinkedHashSet<String>>()
+        private val returns = HashMap<String, Int>()
+
+        /** How something like it was done before, and what stood in fields this time: that is not kept with it. */
+        private val way = CompletableFuture<List<Ways.Way>>()
+        private val fields = HashSet<String>()
+        private val typed = HashSet<String>()
 
         /** Steps in a row that changed nothing on the screen, and how it looked after the last of them. */
         private var dead = 0
@@ -356,6 +380,25 @@ class LiveSession private constructor(private val context: Context, private val 
 
         private fun offers() = offer.getNow(emptyList()).filter { (failed[it] ?: 0) < MAX_FAILED }
 
+        private fun recall(): List<Ways.Way> {
+            val done = Ways.load(Ways.home(context)).reversed().ifEmpty { return emptyList() }
+            val from = SystemClock.uptimeMillis()
+            val some = key?.let { Driver.recall(it, done.map(Ways.Way::title), request, ::pay) }.orEmpty().mapNotNull { done.getOrNull(it - 1) }
+            Log.i(TAG, "done before: ${some.size} of ${done.size} in ${SystemClock.uptimeMillis() - from} ms")
+            return some
+        }
+
+        private fun known() = way.getNow(emptyList())
+
+        /** After the last word, so that nobody waits for it. */
+        private fun learn(since: Int) {
+            val choices = offers().flatMap { it.parameters }.flatMap { p -> CHOICES.findAll(p).flatMap { it.groupValues[1].split('/') } }.toSet()
+            val way = Ways.clean(request, did, fields.flatMap { listOf(it, it.take(20)) }, choices) ?: return
+            val kept = key?.let { Driver.tidy(it, way, ::pay) }?.let { Ways.settle(way, it) }
+            Log.i(TAG, "way of ${way.steps.size} steps ${if (kept == null) "not kept" else "kept"}")
+            Ways.keep(Ways.home(context), kept ?: return, since)
+        }
+
         private fun pick(): List<Functions.Function> {
             val from = SystemClock.uptimeMillis()
             val all = Hands.functions().ifEmpty { return emptyList() }
@@ -365,6 +408,7 @@ class LiveSession private constructor(private val context: Context, private val 
         }
 
         override fun run() {
+            workers.execute { way.complete(runCatching(::recall).getOrDefault(emptyList())) }
             workers.execute { offer.complete(runCatching(::pick).getOrDefault(emptyList())) }
             val problem = runCatching { work() }.exceptionOrNull() ?: return
             Log.w(TAG, "job", problem)
@@ -383,15 +427,25 @@ class LiveSession private constructor(private val context: Context, private val 
                 // The last word. Asked for more, the model would find that it is not done yet, and do it.
                 if (refused) return finish("你按了取消，这一步没有做")
                 twice?.let { return finish("“${it.substringAfter("：")}”已经做过一次，没有看出新的结果。为免重复，没有再做，请你看一眼") }
-                if (circling) return stop("来回试了几次，又回到了同一页，先停下。可以换个说法，或者自己点一下再让我继续")
-                if (looks >= MAX_LOOKS) return stop("画面一直没有变化，先停下。可以换个说法，或者自己点一下再让我继续")
-                if (dead >= MAX_DEAD) return stop("连续 $dead 次操作，屏幕都没有变化，先停下。可以换个说法，或者自己点一下再让我继续")
+                if (circling) return astray("来回试了几次，又回到了同一页，先停下。可以换个说法，或者自己点一下再让我继续")
+                if (looks >= MAX_LOOKS) return astray("画面一直没有变化，先停下。可以换个说法，或者自己点一下再让我继续")
+                if (dead >= MAX_DEAD) return astray("连续 $dead 次操作，屏幕都没有变化，先停下。可以换个说法，或者自己点一下再让我继续")
             }
             stop("已经做了 $MAX_STEPS 步还没有完成，先停下")
         }
 
-        private fun finish(answer: String) { loop.post { conclude(mine, answer) } }
+        private fun finish(answer: String) {
+            val since = Ways.cleared
+            if (!refused && twice == null && !GIVES_UP.containsMatchIn(answer)) workers.execute { runCatching { learn(since) }.onFailure { Log.w(TAG, "way", it) } }
+            loop.post { conclude(mine, answer) }
+        }
         private fun stop(why: String) { loop.post { if (mine == turn && !over) { note(why); rest() } } }
+
+        /** It went astray. What it had to go by was then of no help. */
+        private fun astray(why: String) {
+            if (alive) Ways.drop(Ways.home(context), known())
+            stop(why)
+        }
 
         /** What to do now, about the screen as it is now. Null when nobody answers or the turn is over. */
         private fun next(): Driver.Next? {
@@ -400,11 +454,12 @@ class LiveSession private constructor(private val context: Context, private val 
             while (alive) {
                 val offers = offers()
                 // First thing of all: what an app does by itself need not be done on the screen.
-                val offered = { offers.isEmpty() && did.isEmpty() && offers().isNotEmpty() }
+                val knew = known()
+                val offered = { did.isEmpty() && (offers.isEmpty() && offers().isNotEmpty() || knew.isEmpty() && known().isNotEmpty()) }
                 val controls = controls()
                 val app = front()
                 // A function needs no picture of what happens to be on the screen.
-                val direct = offers.isNotEmpty() && failed.isEmpty() && did.all(CALLED::containsMatchIn)
+                val direct = offers.any { it.packageName != Direct.SYSTEM } && failed.isEmpty() && did.all(CALLED::containsMatchIn)
                 val poor = names() < POOR && !direct
                 // A tap that changed no control may have changed the picture, and the reason why may be there.
                 val wanted = seeing || dead > 0 || poor
@@ -417,14 +472,15 @@ class LiveSession private constructor(private val context: Context, private val 
                 sight = picture?.let(Sight::small)
                 val unseen = picture == null && (wanted || dark)
                 val case = Driver.Case(
-                    before, request, did.toList(), notes.toList(), read, been(exact = false).groupingBy { it }.eachCount().map { (what, times) -> "$what，$times 次" },
+                    before, request, did.mapIndexed { i, line -> if (i >= did.size - 3) line else brief(line) }, notes.toList(), read, been(exact = false).groupingBy { it }.eachCount().map { (what, times) -> "$what，$times 次" },
                     app, controls, picture, partial = picture != null && (poor || gap != null), unseen = unseen,
                     functions = Functions.describe(offers), time = LocalDateTime.now().format(TIME),
+                    more = more(), pages = elsewhere(), doors = if (page in finished) closed(page) else "", below = arrived && more().isEmpty() && HandsService.service.value?.goesOn(Display.DEFAULT_DISPLAY) == true, hard = hard(), way = Ways.tell(known().filter { way -> did.count { it.startsWith("✓") } < way.steps.size }),
                 )
                 val from = SystemClock.uptimeMillis()
                 val question = ask(case)
                 val now = watch(question, moved < MAX_MOVED, offered)
-                if (did.isEmpty() && !offer.isDone) runCatching { offer.get(PICK_MS, TimeUnit.MILLISECONDS) }
+                if (did.isEmpty() && !(offer.isDone && way.isDone)) runCatching { CompletableFuture.allOf(offer, way).get(PICK_MS, TimeUnit.MILLISECONDS) }
                 if (!alive) return null
                 if (offered()) { Log.i(TAG, "an app may do it, asking again"); continue }
                 if (now == null) { moved++; Log.i(TAG, "ask dropped after ${SystemClock.uptimeMillis() - from} ms, the page went on"); continue }
@@ -456,7 +512,7 @@ class LiveSession private constructor(private val context: Context, private val 
                 }
             }
             send()
-            loop.postDelayed({ if (alive && !answer.isDone) { Log.i(TAG, "late, asking twice"); send() } }, LATE_MS)
+            if (!case.hard) loop.postDelayed({ if (alive && !answer.isDone) { Log.i(TAG, "late, asking twice"); send() } }, LATE_MS)
             return answer
         }
 
@@ -475,6 +531,20 @@ class LiveSession private constructor(private val context: Context, private val 
             return now
         }
 
+        private fun words(all: List<Node>) = all.filter { it.label.isNotEmpty() && !it.editable && !it.password }.distinctBy { if (it.box >= 0) "${it.window} ${it.box}" else "- ${it.at}" }.map { it.label.replace('\n', ' ').take(20) }
+
+        private fun more() = (pages[page].orEmpty() - words(shown).toSet()).take(MAX_MORE).joinToString("、")
+
+        private fun closed(page: String) = (doors[page].orEmpty() - opened[page].orEmpty()).take(MAX_MORE).joinToString("、")
+
+        private fun elsewhere() = pages.entries.filter { it.key != page && it.value.size > 2 }.toList().takeLast(4)
+            .joinToString("\n") { (name, all) ->
+                "〈${name.substringAfter('|').take(20)}〉" + if (name in finished) "已经从头读完，没有直接的答案。还没有点进去看过的：${closed(name)}" else all.take(MAX_MORE).joinToString("、")
+            }
+
+        /** Going round in circles: the better model is asked, twice at most. Letting this one think first took six seconds a time and changed nothing. */
+        private fun hard() = (lost && rescues < MAX_RESCUES).also { if (it) { lost = false; rescues++ } }
+
         private fun names() = shown.count { it.label.isNotEmpty() }
 
         private fun picture() = Hands.capture(Display.DEFAULT_DISPLAY, PICTURE)
@@ -492,13 +562,17 @@ class LiveSession private constructor(private val context: Context, private val 
             val touching = lines.filter { TOUCHES.containsMatchIn(it) }.map(::named)
             if (touching.isNotEmpty() && dead == 0) {
                 val now = touching.joinToString("，")
-                if (been(exact = true).count { it == now } >= MAX_ROUNDS) { circling = true; return }
+                if (been(exact = true).count { it == now } >= MAX_ROUNDS) {
+                    if (rescues >= MAX_RESCUES) circling = true
+                    else { lost = true; did += "✗ $now：在这一页上已经做过 $MAX_ROUNDS 次，又回到了原处，没有再做"; last = null }
+                    return
+                }
                 trail += Been(shown, sight, now)
                 if (trail.size > MAX_TRAIL) trail.removeFirst()
             }
             var touched = false
             var settle = false
-            for (line in lines.map { asCall(plain(it)) }.take(MAX_LINES)) {
+            for ((at, line) in lines.map { asCall(plain(it)) }.take(MAX_LINES).withIndex()) {
                 if (!alive) return
                 if (line == LOOK) {
                     seeing = true
@@ -517,19 +591,29 @@ class LiveSession private constructor(private val context: Context, private val 
                 announced = null
                 val outcome = line(line)
                 if (!alive) return
-                val told = "${if (outcome.first) "✓" else "✗"} $name${outcome.second.let { if (it.isEmpty() || outcome.first) "" else "：$it" }}"
+                val (why, more) = outcome.second.substringBefore('\n') to outcome.second.substringAfter('\n', "")
+                val told = "${if (outcome.first) "✓" else "✗"} $name${if (why.isEmpty() || outcome.first) "" else "：$why"}"
+                if (!outcome.first) read = more.take(6000)
                 note(told)
                 val touch = TOUCHES.containsMatchIn(line)
+                if (WHOLE.containsMatchIn(outcome.second)) finished += page
+                if (outcome.first && at == 0) (BY_NAME.find(line)?.groupValues?.get(1) ?: NUMBER.find(name)?.let { name.substringAfter('（').removeSuffix("）") })?.let { opened.getOrPut(page) { HashSet() } += it.take(20) }
                 // Only of a touch is it unknown whether anything came of it.
                 did += if (outcome.first && CALL.matches(line)) "$told，返回：${outcome.second.take(200)}${if (announced != null) "（已经做过，不能再做一次）" else ""}"
-                else if (outcome.first && announced != null) "$told（已经做过，不能再做一次）" else if (outcome.first && !touch) "$told（手机已确认）" else told
+                else if (outcome.first && announced?.startsWith(SafetyRules.PAY) == true) "$told（已经做过，不能再做一次）" else if (outcome.first && !touch) "$told（手机已确认）" else told
                 last = did.last() to shown
+                if (outcome.first) typed += if (CALL.matches(line)) QUOTED.findAll(line).map { it.groupValues[1] } else listOfNotNull(TEXT.find(line)?.groupValues?.get(1)).asSequence()
                 if (outcome.first && !touch) read = (if (CALL.matches(line) && read.isNotEmpty()) "$read\n${outcome.second}" else outcome.second).take(6000)
                 touched = touched || touch
                 settle = settle || touch || KEYS.containsMatchIn(line)
                 if (!outcome.first) {
+                    when (fails.merge(name, 1, Int::plus)) {
+                        1 -> Unit
+                        2 -> { did[did.lastIndex] += "（同样的已经失败 2 次，这条路走不通）"; lost = true }
+                        else -> circling = true
+                    }
                     // Its name is not in the list: it may have read it in the picture, or guessed it.
-                    if (BY_NAME.containsMatchIn(line)) seeing = true
+                    if (at == 0 && more.isEmpty() && BY_NAME.containsMatchIn(line)) seeing = true
                     return
                 }
             }
@@ -539,7 +623,7 @@ class LiveSession private constructor(private val context: Context, private val 
         }
 
         /** "tap #9" says nothing to the user, nor to the model a step later. */
-        private fun named(line: String) = line + NUMBER.find(line)?.let { Hands.label(it.groupValues[1].toInt(), Display.DEFAULT_DISPLAY) }?.let { "（${it.take(20)}）" }.orEmpty()
+        private fun named(line: String) = line + NUMBER.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { Hands.label(it, Display.DEFAULT_DISPLAY) }?.let { "（${it.take(20)}）" }.orEmpty()
 
         /** "Pressed" only says that a finger came down. Told nothing more, a model pressed a dead spot for minutes and called it done. */
         private fun effect() {
@@ -580,6 +664,16 @@ class LiveSession private constructor(private val context: Context, private val 
         /** Now and then the word "call" is left out. */
         private fun asCall(line: String) = if (offers().any { line.substringBefore(' ') == it.name }) "call $line" else line
 
+        /** Asked to switch off "notification dots" it switched off Freehands' own notifications, and with them itself. Unless the user speaks of it, its row in the system settings is left alone. */
+        private fun own(line: String, size: IntArray): Boolean {
+            val me = context.applicationInfo.loadLabel(context.packageManager).toString()
+            if (!TOUCHES.containsMatchIn(line) || !SETTINGS.containsMatchIn(front()) || request.contains(me, true)) return false
+            if (BY_NAME.find(line)?.groupValues?.get(1) == me) return true
+            val y = NUMBER.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { shown.getOrNull(it - 1)?.centerY }
+                ?: PLACE.find(line)?.groupValues?.get(1)?.let { Relative.toPixels(it, size[0], size[1]) }?.let { NUMBERS.findAll(it).elementAtOrNull(1)?.value?.toIntOrNull() } ?: return false
+            return shown.any { it.label == me && it.clickable && y in it.top - (it.bottom - it.top)..it.bottom + (it.bottom - it.top) }
+        }
+
         /** A function of an app. Two failures and it is no longer offered: then it is up to the screen. */
         private fun call(name: String, parameters: String, line: String): Pair<Boolean, String> {
             val function = offers().firstOrNull { it.name == name } ?: return false to "没有这个功能，请操作屏幕"
@@ -587,13 +681,49 @@ class LiveSession private constructor(private val context: Context, private val 
             return perform("call \"${function.packageName}/${function.id}\" ${parameters.ifEmpty { "{}" }}", line).also { if (!it.first) failed.merge(function, 1, Int::plus) }
         }
 
+        /**
+         * A long number is copied, never made up: it has to stand in what the user said or on a screen seen
+         * this time. The model once left a zero out of a phone number, and the text would have gone to a stranger.
+         * Told so, it may insist: it may have worked the number out.
+         */
+        private fun miscopied(line: String): String? {
+            if (!COPIES.containsMatchIn(line)) return null
+            val seen = numbers(request) + before.flatMap(::numbers) + digits
+            val odd = numbers(line.replace(ELEMENT, "")).firstOrNull { n -> seen.none { it.removePrefix("86") == n.removePrefix("86") } } ?: return null
+            if (!doubted.add(odd)) return null
+            val near = seen.filter { abs(it.length - odd.length) <= 2 }.minByOrNull { apart(it, odd) }?.takeIf { apart(it, odd) <= 3 }
+            return "号码 $odd 在用户的话里和屏幕上都没有出现过" + (near?.let { "，是不是抄错了：$it" } ?: "，请照原样抄")
+        }
+
         private fun line(line: String): Pair<Boolean, String> {
+            if (Ways.HIDDEN.containsMatchIn(line)) return false to "〔〕是以前隐去的内容，要写成这次的"
+            miscopied(line)?.let { return false to it }
+            // What it numbers may never have been in a question: several lines at once, one page after the other.
+            NUMBER.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { Hands.element(it, Display.DEFAULT_DISPLAY) }?.let(::field)
             CALL.matchEntire(line)?.destructured?.let { (name, parameters) -> return call(name, parameters, line) }
+            // With the app's name put in as well. There is only one thing it can mean, as in "call open_settings display" below.
+            if (line.startsWith("call ") && line.endsWith("}")) WORD.findAll(line.substringBefore('{')).map { it.value }.firstOrNull { w -> offers().any { it.name == w } }
+                ?.let { return call(it, "{" + line.substringAfter('{'), line) }
+            LOOSE.matchEntire(line)?.destructured?.let { (name, value) ->
+                offers().firstOrNull { it.name == name }?.parameters?.singleOrNull()?.let { return call(name, JSONObject().put(it.substringBefore('（'), value.trim('"', ' ')).toString(), line) }
+            }
             // Freehands' own screen holds the key and the switches; it is not the model's to work.
             if (front() == context.packageName && !Web.inFront(Display.DEFAULT_DISPLAY) && TOUCHES.containsMatchIn(line)) {
                 return false to "现在是 Freehands 自己的界面，不能操作它。先用 open 打开要用的应用"
             }
             val size = Hands.size(Display.DEFAULT_DISPLAY) ?: return false to "读不到屏幕大小"
+            // A field by its name, or by what stands in it: written ahead for a page not seen yet, there is no number to give.
+            FIELD.find(line)?.destructured?.let { (field, text) ->
+                val until = SystemClock.uptimeMillis() + FILL_MS
+                while (alive) {
+                    val list = Hands.elements(Display.DEFAULT_DISPLAY, quick = true).orEmpty()
+                    val at = list.indexOfFirst { it.editable && it.label.equals(field, true) }.takeIf { it >= 0 } ?: list.indexOfFirst { it.editable && (field in it.label || numbers(field).any { n -> n in numbers(it.label) }) }
+                    if (at >= 0) { field(list[at]); return perform("type #${at + 1} $text", line) }
+                    if (SystemClock.uptimeMillis() > until) return false to "没有叫“$field”的输入框"
+                    Thread.sleep(80)
+                }
+            }
+            if (own(line, size)) return false to "这是 Freehands 自己的一行，不是用户要改的，关掉它这次操作就会中断。退回上一页，另找对应的设置"
             // A name read in the picture, which the app does not report: ask where it is, and press there.
             val name = BY_NAME.find(line)?.groupValues?.get(1)
             if (name != null && sight != null && Hands.nodes(Display.DEFAULT_DISPLAY)?.let { Nodes.find(it, name) } == Nodes.Match.None) {
@@ -602,10 +732,22 @@ class LiveSession private constructor(private val context: Context, private val 
                 val place = picture()?.takeUnless(Sight::black)?.let { shot -> key?.let { Driver.point(it, name, shot, ::pay) } }
                 Log.i(TAG, "where is it: ${SystemClock.uptimeMillis() - from} ms found=${place != null}")
                 if (!alive) return false to "用户打断了"
-                return place?.let { (x, y) -> line("tap $x $y") } ?: (false to "控件里没有“$name”，图上也没有找到")
+                if (place != null) return line("tap ${place.first} ${place.second}")  // else it may be further down
+            }
+            val named = PLACE.find(line)?.groupValues?.get(2)?.trim('"', '“', '”', '（', '）', '(', ')', ' ')
+            if (!named.isNullOrEmpty() && line.trim().startsWith("tap")) {
+                val spot = Relative.toPixels(PLACE.find(line)!!.groupValues[1], size[0], size[1])?.let { NUMBERS.findAll(it).mapNotNull { n -> n.value.toIntOrNull() }.toList() }?.takeIf { it.size > 1 }
+                val one = Hands.nodes(Display.DEFAULT_DISPLAY)?.let { (Nodes.find(it, named) as? Nodes.Match.One)?.node }
+                if (one != null && spot != null && one.label.equals(named, true) && one.contains(spot[0], spot[1])) return perform("tap \"${named.replace("\"", "")}\"", line)
             }
             val real = Relative.toPixels(PLACE.find(line)?.takeIf { it.groupValues[2].isNotEmpty() }?.groupValues?.get(1) ?: line, size[0], size[1]) ?: return false to "坐标是 0～1000 的相对位置，不能超过 1000"
             return perform(real, line)
+        }
+
+        /** The same button once more, not another one of that name: "delete" in a menu, and then in the question that follows. After a text is sent its button is still there. */
+        private fun again(then: List<Node>, now: List<Node>, what: String): Boolean {
+            fun kinds(all: List<Node>) = all.filter { it.label.take(40) == what }.map { it.role }.toSet()
+            return !Nodes.turned(then, now) && (kinds(then) intersect kinds(now)).isNotEmpty()
         }
 
         /** `real` is what the hands get, `line` what the user reads. */
@@ -613,7 +755,8 @@ class LiveSession private constructor(private val context: Context, private val 
             var outcome = Hands.run(real, quick = true)
             outcome.ask?.let { why ->
                 val then = once[why]
-                if (then != null && (why.startsWith(SafetyRules.PAY) || Nodes.same(then, Nodes.listed(Hands.nodes(Display.DEFAULT_DISPLAY).orEmpty())))) {
+                val now = Nodes.listed(Hands.nodes(Display.DEFAULT_DISPLAY).orEmpty())
+                if (then != null && (why.startsWith(SafetyRules.PAY) || again(then, now, why.substringAfter("：")))) {
                     twice = why
                     return false to "已经做过一次，没有再做"
                 }
@@ -622,38 +765,74 @@ class LiveSession private constructor(private val context: Context, private val 
                 if (!alive) return false to "用户打断了"
                 if (!go) { refused = true; return false to "用户取消了" }
                 announced = why
-                once.remove(why)
+                once[why] = now
                 outcome = Hands.run(real, confirmed = true)
-                if (outcome.refused) announced = null
+                if (outcome.refused) { announced = null; once.remove(why) }
             }
             return outcome.ok to listOfNotNull(outcome.detail.ifEmpty { null }, outcome.data).joinToString("\n")
         }
 
+        private fun field(n: Node) { if (n.filled) fields += n.label }
+
         private fun controls(): String {
             shown = Hands.elements(Display.DEFAULT_DISPLAY, quick = true).orEmpty()
             // An app that has just been opened shows its emblem first.
-            while (alive && names() < POOR && (sight == null || last?.first?.contains("open ") == true) && SystemClock.uptimeMillis() - actedAt < FILL_MS) {
+            while (alive && names() < POOR && (sight == null || shown.isEmpty() || last?.first?.contains("open ") == true) && SystemClock.uptimeMillis() - actedAt < FILL_MS) {
                 Thread.sleep(80)
                 shown = Hands.elements(Display.DEFAULT_DISPLAY, quick = true).orEmpty()
             }
-            announced?.let { once.putIfAbsent(it, shown) }
+            val title = HandsService.service.value?.title(Display.DEFAULT_DISPLAY)
+            val was = page
+            page = "${front()}|${title ?: Nodes.title(shown) ?: ""}"
+            arrived = page != was || last?.let { Nodes.turned(it.second, shown) } != false
+            // Some apps give all their pages one name.
+            if (page == was && last?.let { (line, then) -> line.startsWith("✓ tap") && Nodes.turned(then, shown) } == true) { pages.remove(page); doors.remove(page); opened.remove(page); finished.remove(page) }
+            // Back for the second time on a page it has read to the end.
+            if (page != was && page in finished && returns.merge(page, 1, Int::plus) == 2) lost = true
+            val parts = Nodes.rows(shown).values.flatten().toSet()
+            doors.getOrPut(page) { LinkedHashSet() }.let { all ->
+                shown.forEachIndexed { i, n -> if (i !in parts && n.clickable && !n.editable && n.on == null && n.label.length > 1 && !BACK.matches(n.label)) all += n.label.replace('\n', ' ').take(20) }
+                all += DOOR.findAll(read).map { it.groupValues[1].take(20) }.filter { !BACK.matches(it) }
+            }
+            pages.getOrPut(page) { LinkedHashSet() }.let { all -> all += words(shown); all += READ.findAll(read).map { it.groupValues[1].take(20) } }
+            for (n in shown) if (!n.password) { digits += numbers(n.label); field(n) }
+            digits += numbers(read)
             last?.let { (line, then) ->
-                val change = Nodes.change(then, shown)
-                // What a function did need not show.
-                if (change != Nodes.UNCHANGED || !CALLED.containsMatchIn(line)) did[did.lastIndex] = "$line → " + when {
+                val change = Nodes.change(then, shown, title)
+                if (Nodes.turned(then, shown)) seeing = false  // it asked to see the page before
+                // What a function did need not show, and reading a page moves it.
+                if ((change != Nodes.UNCHANGED || !CALLED.containsMatchIn(line)) && !line.startsWith("✓ list")) did[did.lastIndex] = "$line → " + when {
                     change != Nodes.UNCHANGED -> change
                     redrawn -> "画面变了"
                     line.endsWith(LOOK) -> "画面和刚才一样，不用再看，直接决定下一步"
-                    announced != null -> "已经点到了，只是屏幕没有显示结果"
+                    announced != null -> "已经点到了，只是屏幕没有显示结果，不能再做一次"
                     else -> change
                 }
+                if (announced?.startsWith("发送") == true && typed.any { t -> shown.any { it.filled && it.label == t } }) did[did.lastIndex] += "；刚才写的字还在输入框里，如果那就是要发的内容，说明没有发出去"
             }
             return Hands.size(Display.DEFAULT_DISPLAY)?.let { Nodes.describe(shown, it[0], it[1]) }.orEmpty()
         }
     }
 
+    /** Of a step some time ago only where it led. */
+    private fun brief(line: String) = line.replace(GONE, "").replace(NEW) { "新出现：${it.groupValues[1]}" }.removeSuffix(" → ").removeSuffix("；")
+
+    private fun numbers(text: String) = LONG.findAll(text.map { c -> HAN.indexOf(c).let { if (it < 0) c else '0' + it % 10 } }.joinToString("")).map { m -> m.value.filter(Char::isDigit) }.filter { it.length >= 7 }.toList()
+
+    /** How many digits have to be changed, put in or left out to get from one to the other. */
+    private fun apart(a: String, b: String): Int {
+        var row = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val next = IntArray(b.length + 1)
+            next[0] = i
+            for (j in 1..b.length) next[j] = minOf(row[j] + 1, next[j - 1] + 1, row[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+            row = next
+        }
+        return row[b.length]
+    }
+
     /** Now and then the model writes every quote as \\". */
-    private fun plain(line: String) = if (Regex("(?<!\\\\)\"").containsMatchIn(line)) line else line.replace("\\\"", "\"")
+    private fun plain(line: String) = line.trim().replace(BOTH, "$1").replace(AFTER, "$1").let { line -> if (Regex("(?<!\\\\)\"").containsMatchIn(line)) line else line.replace("\\\"", "\"") }
 
     private fun front() = HandsService.service.value?.front(Display.DEFAULT_DISPLAY).orEmpty()
 
@@ -668,11 +847,28 @@ class LiveSession private constructor(private val context: Context, private val 
         private const val MAX_DEAD = 3
         private val GIVES_UP = Regex("无法|不能|看不|没有?找到|找不到|未找到|未显示|没有?显示|没有?看到|做不到")
         private const val MAX_LOOKS = 3
+        private const val MAX_MORE = 40
+        private const val MAX_RESCUES = 2
+        private val READ = Regex("(?m)^(?:可点|文字) \"(.+?)\"")
+        private val DOOR = Regex("(?m)^可点 \"(.{2,}?)\"(?!.*已[开关]$)")
+        private val BACK = Regex("返回|转到上一层级|向上导航|Back|Navigate up", RegexOption.IGNORE_CASE)
         private const val MAX_FAILED = 2
 
         /** How much longer than the first answer it may take to find out which functions there are. */
         private const val PICK_MS = 800L
         private val CALL = Regex("\\s*call\\s+([^\\s{\"]+)\\s*(\\{.*\\})?\\s*", RegexOption.DOT_MATCHES_ALL)
+        private val SETTINGS = Regex("settings|securitycenter|systemmanager")
+        private val COPIES = Regex("^\\s*(type|call)\\b")
+        private val ELEMENT = Regex("^\\s*type\\s+(#\\d+|[\"“][^\"”]*[\"”](?=\\s+\"))")
+        private val LONG = Regex("\\d(?:[\\s\\-()（）]{0,2}\\d){6,}")
+        private const val HAN = "〇一二三四五六七八九零幺"
+        private val FIELD = Regex("^\\s*type\\s+(?:[\"“]|#(?=\\d{5}))([^\"”]+?)[\"”]?\\s+(\".*\")\\s*$")
+        private val QUOTED = Regex("\"([^\"]{2,})\"")
+        private val TEXT = Regex("^\\s*type\\b.*?\"([^\"]+)\"\\s*$")
+        private val WORD = Regex("[A-Za-z_][A-Za-z0-9_]*")
+        private val LOOSE = Regex("\\s*call\\s+([^\\s{\"]+)\\s+([^{]+)")
+        private val WHOLE = Regex("整页就是这些|这一页从头到尾")
+        private val CHOICES = Regex("可选 ([^\\s；{}]+)")
         private val CALLED = Regex("^[✓✗] call ")
         private val TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd EEEE HH:mm", Locale.CHINA)
         private const val MAX_ROUNDS = 2
@@ -682,11 +878,19 @@ class LiveSession private constructor(private val context: Context, private val 
         private const val SETTLE_MS = 900L
         private const val SLOW_MS = 500L
 
+        /** A number and the name as well: the number will do. */
+        private val BOTH = Regex("^((?:tap|click|long)\\s+#\\d+)\\s+[\"“（(].*$", RegexOption.IGNORE_CASE)
+        /** What else stands in the row, copied along with its name. */
+        private val AFTER = Regex("^((?:tap|click)\\s+\"[^\"]+\")\\s*（.*$", RegexOption.IGNORE_CASE)
+        private val GONE = Regex("不见了：[^；]*(；|$)")
+        private val NEW = Regex("新出现：([^、；]*(?:、[^、；]*)?)[^；]*")
+
         private val BY_NAME = Regex("^\\s*(?:tap|click)\\s+[\"“](.+?)[\"”]\\s*$")
         private const val LATE_MS = 2500L
 
         /** A place pointed at in the picture. What it is called is for the user and for the steps to come, not for the hands. */
         private val PLACE = Regex("^(\\s*(?:tap|click|double|long|swipe|drag)\\s+\\d+[\\s,]+\\d+)\\s*([\"“（(].*)?")
+        private val NUMBERS = Regex("\\d+")
         private val NUMBER = Regex("^\\w+\\s+#(\\d+)")
 
         /** Long edge of the picture the model gets. At 768 it pointed two in a hundred of the height beside a switch, at 1024 and more it hit 26 of 26 things. */

@@ -90,6 +90,15 @@ class DebugReceiver : BroadcastReceiver() {
             // Requests to the real model about whatever is in front, as if typed, with | between them. It costs money. The talk goes to files/live.txt.
             "dev.freehands.debug.ASK" -> thread {
                 val out = File(app.filesDir, "live.txt").apply { delete() }
+                // Kept only when asked for: it holds all that was on the screen.
+                if (intent.getBooleanExtra("trace", false)) File(app.filesDir, "trace").let { dir ->
+                    dir.mkdirs()
+                    dev.freehands.live.Driver.trace = { case, answer ->
+                        val name = File(dir, "${System.currentTimeMillis()}")
+                        case.picture?.let { b -> File("$name.jpg").outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, it) } }
+                        File("$name.json").writeText(org.json.JSONObject().put("question", dev.freehands.live.Driver.question(case)).put("answer", answer ?: org.json.JSONObject.NULL).toString())
+                    }
+                }
                 fun until(seconds: Int, test: () -> Boolean): Boolean {
                     val end = android.os.SystemClock.uptimeMillis() + seconds * 1000
                     while (!test()) { if (android.os.SystemClock.uptimeMillis() > end) return false; Thread.sleep(100) }
@@ -118,9 +127,10 @@ class DebugReceiver : BroadcastReceiver() {
                 LiveSession.stop("测试结束")
                 Log.i(TAG, "ASK done")
             }
+            "dev.freehands.debug.FORGET" -> dev.freehands.live.Ways.run { clear(home(app)) }
             "dev.freehands.debug.LINE" -> thread {
                 val t = android.os.SystemClock.uptimeMillis()
-                val outcome = Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0))
+                val outcome = Hands.run(intent.getStringExtra("line")!!, intent.getIntExtra("display", 0), confirmed = intent.getBooleanExtra("confirmed", false), quick = intent.getBooleanExtra("quick", false))
                 Log.i(TAG, "LINE ${android.os.SystemClock.uptimeMillis() - t} ms $outcome tier=${Hands.tier}")
             }
         }

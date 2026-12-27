@@ -41,6 +41,11 @@ class DriverTest {
         assertNull("cut off before it said what to do", Driver.parse("看：要导航").answer)
     }
 
+    @Test fun aNotationOfItsOwn() {
+        assertEquals(listOf("tap \"电话\""), Driver.parse("看：要关通知；没成\n做：tap \"电话\"\n\n<action>tap \"电话\"</action>").lines)
+        assertEquals(listOf("scroll down"), Driver.parse("看：x；没成\n做：scroll down\n\n<tool_call>\n<function=scroll>\n</tool_call>").lines)
+    }
+
     @Test fun aPlaceInThePicture() {
         assertEquals(500 to 387, Driver.place("500 387"))
         assertEquals(500 to 387, Driver.place("(500, 387)"))

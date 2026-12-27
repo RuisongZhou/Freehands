@@ -29,8 +29,11 @@ object SafetyRules {
         for (node in under) {
             if (node.password || node.editable) continue  // focusing a field sends nothing
             // A whole page is under every finger; only things one presses count.
-            if (!node.clickable && node.label.length > 24) continue
+            val long = node.label.length > 24
+            if (!node.clickable && long) continue
             val group = groups.firstOrNull { it.second.containsMatchIn(node.label) } ?: continue
+            // A row of a list says what is in it: "draft to be sent to ...". It is opened, nothing is sent.
+            if (long && group.first != PAY && !node.role.contains("Button")) continue
             return "${group.first}：${node.label.take(40)}"
         }
         return null

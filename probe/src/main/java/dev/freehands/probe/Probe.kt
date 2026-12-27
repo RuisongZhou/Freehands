@@ -112,6 +112,7 @@ class ProbeActivity : Activity() {
             text = name
             setOnClickListener { content.removeAllViews(); content.addView(make()); State.values["page"] = name }
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        rows = { content.removeAllViews(); content.addView(rowsPage(this)); State.values["page"] = "长页" }
         content.addView(scroll)
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -137,6 +138,9 @@ class ProbeActivity : Activity() {
         super.onDestroy()
     }
 
+    /** Shows the long page. It has no tab: with one more the names of the others would wrap. */
+    var rows: () -> Unit = {}
+
     companion object { @Volatile var shown: java.lang.ref.WeakReference<ProbeActivity>? = null }
 }
 
@@ -146,6 +150,7 @@ class StateProvider : ContentProvider() {
         if (method == "reset") State.reset()
         // A fresh start where nobody may force-stop it.
         if (method == "quit") ProbeActivity.shown?.get()?.let { it.runOnUiThread { it.finishAndRemoveTask() } }
+        if (method == "rows") ProbeActivity.shown?.get()?.let { it.runOnUiThread { it.rows() } }
         return Bundle().apply { State.values.forEach { (k, v) -> putString(k, v) } }
     }
     override fun query(uri: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?) =

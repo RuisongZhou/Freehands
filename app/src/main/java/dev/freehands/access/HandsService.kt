@@ -80,11 +80,12 @@ class HandsService : AccessibilityService() {
         fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean, window: Int) {
             if (out.size >= MAX_NODES || depth > MAX_DEPTH || !info.isVisibleToUser) return
             info.getBoundsInScreen(rect)
+            val text = info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText }
             val label = if (info.isPassword) "" else
-                (info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText } ?: info.contentDescription
+                (text ?: info.contentDescription
                     ?: info.hintText ?: "").toString().let { if ('<' in it) it.replace(TAGS, "") else it }
             val mine = out.size
-            val kept = label.isNotBlank() || info.isClickable || info.isEditable
+            val kept = label.isNotBlank() || info.isClickable || info.isEditable || info.isCheckable || info.rangeInfo != null  // the switch of a row has no name of its own
             if (kept) {
                 @Suppress("DEPRECATION")  // the call that replaced isChecked is newer than Android 16
                 out += Node(
@@ -92,6 +93,8 @@ class HandsService : AccessibilityService() {
                     rect.left, rect.top, rect.right, rect.bottom,
                     info.isClickable, info.isEditable, info.isPassword, typing && info.isFocused, info.packageName?.toString().orEmpty(), web,
                     if (info.isCheckable) info.isChecked else null, info.isSelected, window, mine,
+                    dead = !info.isEnabled, level = info.rangeInfo?.takeIf { "Seek" in (info.className ?: "") && it.max > it.min }?.let { ((it.current - it.min) * 100 / (it.max - it.min)).toInt() },
+                    filled = info.isEditable && text != null && !info.isPassword,
                 )
             }
             val inPage = web || info.className?.endsWith("WebView") == true
@@ -103,10 +106,54 @@ class HandsService : AccessibilityService() {
             val frame = out.size
             window.getBoundsInScreen(rect)
             out += Node("", "Window", rect.left, rect.top, rect.right, rect.bottom, window = i, at = frame)
-            window.root?.let { walk(it, 0, window.isFocused, false, i) }
+            // The keys of a keyboard and the bars of the system would be half of what the model has to read.
+            if (!fixture(window, rect)) window.root?.let { walk(it, 0, window.isFocused, false, i) }
             out[frame] = out[frame].copy(end = out.size - 1)
         }
         return out
+    }
+
+    private fun fixture(window: AccessibilityWindowInfo, at: Rect) = window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+        window.type == AccessibilityWindowInfo.TYPE_SYSTEM && minOf(at.width(), at.height()) * 10 < maxOf(resources.displayMetrics.heightPixels, resources.displayMetrics.widthPixels)
+
+    /**
+     * Turns the largest list on the screen by a page, as the list itself does it: at once, and
+     * without pressing anything. False at its end. Null when nothing here says that it scrolls up and down.
+     */
+    fun turn(displayId: Int, down: Boolean): Boolean? = list(displayId, down)?.let { (list, act) -> act != null && list.performAction(act.id) }
+
+    /** Whether anything here says that it scrolls up and down. */
+    fun scrolls(displayId: Int): Boolean = list(displayId, true) != null
+
+    /** Whether the page goes on below what shows. */
+    fun goesOn(displayId: Int): Boolean = list(displayId, true)?.second != null
+
+    private fun list(displayId: Int, down: Boolean): Pair<AccessibilityNodeInfo, AccessibilityAction?>? {
+        val rect = Rect()
+        var best: AccessibilityNodeInfo? = null
+        var area = 0
+        fun way(info: AccessibilityNodeInfo, down: Boolean): AccessibilityAction? {
+            val can = info.actionList
+            (if (down) AccessibilityAction.ACTION_SCROLL_DOWN else AccessibilityAction.ACTION_SCROLL_UP).let { if (it in can) return it }
+            // Many lists only know forward and backward. Sideways ones do too.
+            val rows = info.collectionInfo
+            if (AccessibilityAction.ACTION_SCROLL_RIGHT in can || AccessibilityAction.ACTION_SCROLL_LEFT in can || SIDEWAYS.containsMatchIn(info.className ?: "") ||
+                rows != null && rows.rowCount == 1 && rows.columnCount > 1) return null
+            return (if (down) AccessibilityAction.ACTION_SCROLL_FORWARD else AccessibilityAction.ACTION_SCROLL_BACKWARD).takeIf { it in can }
+        }
+        fun look(info: AccessibilityNodeInfo, depth: Int) {
+            if (depth > MAX_DEPTH || !info.isVisibleToUser) return
+            if (info.isScrollable && (way(info, true) ?: way(info, false)) != null) {
+                info.getBoundsInScreen(rect)
+                val size = rect.width() * rect.height()
+                // Of a list in a scrolling page the one that still can.
+                if (best == null || size > area && way(best!!, down) == null || size * 10 > area * 7 && way(info, down) != null) { best = info; area = size }
+            }
+            for (i in 0 until info.childCount) info.getChild(i)?.let { look(it, depth + 1) }
+        }
+        windows(displayId).firstOrNull { it.isFocused }?.root?.let { look(it, 0) }
+        val list = best ?: return null
+        return list to way(list, down)
     }
 
     /** A window here takes input. A starting app can be read a moment before that, and drops taps until then. */
@@ -119,6 +166,12 @@ class HandsService : AccessibilityService() {
             ?: all.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         return window?.root?.packageName?.toString()
     }
+
+    /** Which app window takes input here, or null while none does. A page opened anew has another one, whatever moves on the old page. */
+    fun window(displayId: Int): Int? = windows(displayId).firstOrNull { it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.takeIf { it.root != null }?.id
+
+    /** What the window in front calls itself: often the name of the page. */
+    fun title(displayId: Int): String? = windows(displayId).firstOrNull { it.isFocused }?.title?.toString()?.trim()?.ifEmpty { null }
 
     /** Where the keyboard starts on this display, or null when none is up. */
     fun keyboardTop(displayId: Int): Int? = windows(displayId)
@@ -224,6 +277,12 @@ class HandsService : AccessibilityService() {
         return setText(field, now.replaceRange(from, maxOf(a, b), text), from + text.length)
     }
 
+    /** Puts text in the focused field in place of what it holds. */
+    fun replaceText(displayId: Int, text: String): Boolean {
+        val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
+        return setText(field, text, text.length)
+    }
+
     /** The selection, or the character before the cursor. */
     fun deleteBeforeCursor(displayId: Int): Boolean {
         val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
@@ -296,6 +355,8 @@ class HandsService : AccessibilityService() {
     companion object {
         private const val MAX_NODES = 1500
         private const val MAX_DEPTH = 60
+
+        private val SIDEWAYS = Regex("Horizontal|ViewPager")
 
         /** Some apps leave the markup of a text in what they tell accessibility. */
         private val TAGS = Regex("</?[a-zA-Z][^<>]*>")

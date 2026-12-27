@@ -15,6 +15,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +31,9 @@ import dev.freehands.live.LiveKey
 import dev.freehands.live.LiveService
 import dev.freehands.live.LiveSession
 import dev.freehands.live.LiveState
+import dev.freehands.live.Ways
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
@@ -43,6 +47,9 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
     var speak by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf("") }
+    val ways by Ways.all.collectAsState()
+    var open by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Ways.load(Ways.home(context)) } }
     /* RETIRED-VIDEO
     val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { answer ->
         val consent = answer.data.takeIf { answer.resultCode == Activity.RESULT_OK }
@@ -56,7 +63,7 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
         else { problem = ""; LiveService.start(context, speak) }  // RETIRED-VIDEO if (!enhanced) screen.launch(Recording.ask(context))
     }
     Section(
-        "实时模式", "说一句或打一句，Qwen 看着屏幕替你操作。处理期间，屏幕上的控件文字会发给阿里云，需要看图时再加一张截图；麦克风打开后，声音也会一直发送。",
+        "实时模式", "说一句或打一句，Qwen 看着屏幕替你操作。处理期间，屏幕上的控件文字会发给阿里云，需要看图时再加一张截图；麦克风打开后，声音也会一直发送。办成的事会记下点了哪些按钮，下次做同类的事更快；不记你的原话、姓名、号码和输入的内容。",
     ) {
         if (!hasKey) {
             OutlinedTextField(
@@ -89,6 +96,13 @@ internal fun LiveCard(basic: Boolean, enhanced: Boolean) {
             }
         }
         if (problem.isNotEmpty()) Text(problem)
+        val known = ways.orEmpty()
+        if (known.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("记住的做法：${known.size} 条", Modifier.weight(1f))
+            TextButton({ open = !open }) { Text(if (open) "收起" else "查看") }
+            TextButton({ Ways.clear(Ways.home(context)); open = false }) { Text("清空") }
+        }
+        if (open) known.reversed().forEach { Text("${it.title}\n${it.steps.joinToString("；")}", style = MaterialTheme.typography.bodySmall) }
         lines.takeLast(8).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
         if (spent > 0) Text("这次大约花了 ¥%.3f".format(spent), style = MaterialTheme.typography.bodySmall)
     }

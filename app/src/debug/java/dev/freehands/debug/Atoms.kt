@@ -40,7 +40,7 @@ class Atoms(private val context: Context, private val display: Int) {
     private var suite = ""
 
     private val suites: Map<String, () -> Unit> = linkedMapOf(
-        "触控" to ::touch, "文字" to ::text, "提示" to ::announced, "控件" to ::controls, "图片" to ::pictures, "视频" to ::video,
+        "触控" to ::touch, "文字" to ::text, "提示" to ::announced, "控件" to ::controls, "整页" to ::whole, "图片" to ::pictures, "视频" to ::video,
         "浏览器" to ::browser, "应用" to ::apps, "标注" to ::drawing, "朗读" to ::speech, "联网" to ::online, "功能" to ::functions,
         "悬浮条" to ::caption, "录屏" to ::recording, "实时" to ::live, "实时改句" to ::correcting, "实时黑屏" to ::unseen, "实时结果" to ::answered, "实时做完" to ::through, "实时自绘" to ::drawn, "实时功能" to ::called,
     )
@@ -91,8 +91,8 @@ class Atoms(private val context: Context, private val display: Int) {
         step("全选、复制、粘贴") { unlocked(); act("press select_all"); act("press copy"); act("press select_all"); act("press delete"); expect("text", ""); act("press paste"); act("press paste"); expect("text", "Hi 牛肉Hi 牛肉") }
         step("剪切") { act("press select_all"); act("press cut"); expect("text", "") }
         step("按编号输入") {
-            val n = Hands.elements(display).orEmpty().indexOfFirst { it.editable && !it.password } + 1
-            act("type #$n \"编号\""); expect("text", "编号")
+            fun field() = Hands.elements(display).orEmpty().indexOfFirst { it.editable && !it.password } + 1
+            act("type #${field()} \"旧的 138 0000\""); expect("text", "旧的 138 0000"); act("type #${field()} \"编号\""); expect("text", "编号")  // it replaces what is there
         }
         step("回车") { act("press enter"); expect("enters", "1") }
         step("等待文字出现") { act("wait \"立即支付\"") }
@@ -298,13 +298,61 @@ class Atoms(private val context: Context, private val display: Int) {
         }
     }
 
+    /** A page longer than the screen, as the model works it: `quick`, and by names. */
+    private fun whole() {
+        page("基本"); tell("rows"); expect("page", "长页")
+        fun row(name: String) = Hands.elements(display, quick = true).orEmpty().firstOrNull { it.label == name }
+        step("看得出行末的开关") {
+            check(row("夜间免打扰")?.on == false && row("锁屏显示")?.on == true) { "${row("夜间免打扰")} ${row("锁屏显示")}" }
+            act("tap \"夜间免打扰\""); expect("row 夜间免打扰", "true"); until("开了却看不出来") { row("夜间免打扰")?.on == true }
+        }
+        step("看得出按钮变灰") {
+            check(row("加一档")?.dead == false) { "还能点，却说是灰的" }
+            repeat(3) { act("tap \"加一档\"") }; expect("more", "3"); until("看不出变灰") { row("加一档")?.dead == true }
+        }
+        step("图标上盖了按钮，点到按钮") {
+            val n = Hands.elements(display).orEmpty().indexOfFirst { it.label.isEmpty() && it.clickable && it.role == "ImageView" } + 1
+            check(n > 0) { "没有列出没有名字的图标" }
+            act("tap \"写好了\""); act("tap #$n"); expect("over", "1"); check(state("under") == null) { "点到了下面的图标" }
+        }
+        step("从头读到尾") {
+            val all = act("list").data.orEmpty()
+            check("\"夜间免打扰\"（晚上不响铃） 已开" in all && "项目 30" in all && "\"最后的开关\"（在这一页的最下面） 已开" in all && "整页就是这些" in all && all.split("说明 17").size == 2) { all.takeLast(300) }
+        }
+        step("点屏幕外的一行") {
+            check(Hands.run("tap \"夜间免打扰\"", display, quick = true).ok); expect("row 夜间免打扰", "false")  // it is at the end now
+            check(Hands.run("tap \"最后的开关\"", display, quick = true).ok); expect("row 最后的开关", "false")
+        }
+        step("没有的就说没有，并说有什么") {
+            val o = Hands.run("tap \"没有这一行\"", display, quick = true); check(!o.ok && "项目 15" in o.data.orEmpty() && "夜间免打扰" in o.data.orEmpty()) { "$o" }
+        }
+    }
+
+    /** What every phone can do without an app offering it, and without the helper. */
+    private fun system() {
+        val audio = context.getSystemService(android.media.AudioManager::class.java); val stream = android.media.AudioManager.STREAM_ALARM
+        fun system(name: String, parameters: String) = Hands.run("call \"android/$name\" $parameters", display)
+        step("系统：调音量") {
+            val old = audio.getStreamVolume(stream)
+            try {
+                check(system("set_volume", "{\"which\":\"alarm\",\"percent\":100}").ok && audio.getStreamVolume(stream) == audio.getStreamMaxVolume(stream)) { "${audio.getStreamVolume(stream)}" }
+                check(system("set_volume", "{\"which\":\"alarm\",\"percent\":50}").ok && audio.getStreamVolume(stream) < audio.getStreamMaxVolume(stream)) { "${audio.getStreamVolume(stream)}" }
+            } finally { audio.setStreamVolume(stream, old, 0) }
+        }
+        // The page before it keeps moving: that alone does not mean the new one is there.
+        page("视频"); act("tap \"播放\""); until("没有开始播放") { state("playing") == "true" }
+        step("系统：直接打开设置的一页") { val o = system("open_settings", "{\"page\":\"display\"}"); check(o.ok && "settings" in front().orEmpty()) { "$o ${front()}" } }
+        step("系统：参数不对会说明") { val o = system("open_settings", "{\"page\":\"x\"}"); check(!o.ok && "display" in o.detail) { "$o" }; check(!system("set_volume", "{}").ok) { "没有参数也成功了" } }
+    }
+
     /** What an app offers to be called directly: here the target app's own, as any app may have them. */
     private fun functions() {
         fun offered() = Hands.functions().filter { it.packageName == PROBE }
         fun call(name: String, parameters: String, confirmed: Boolean = false) = Hands.run("call \"$PROBE/$PROBE.Shop#$name\" $parameters", display, confirmed)
         if (display != Display.DEFAULT_DISPLAY) return step("功能") { throw Skip("不需要屏幕") }
-        if (ShellLink.service.value == null) return step("没有增强权限就没有功能") { check(Hands.functions().isEmpty()) { "列出了功能" }; check(!call("queryStock", "{}").ok) { "调用成功了" } }
-        if (Hands.functions().isEmpty()) return step("系统没有提供") { throw Skip("这个系统不能列出应用的功能") }
+        system()
+        if (ShellLink.service.value == null) return step("没有增强权限就没有功能") { check(offered().isEmpty()) { "列出了功能" }; check(!call("queryStock", "{}").ok) { "调用成功了" } }
+        if (Hands.functions().all { it.packageName == dev.freehands.control.Direct.SYSTEM }) return step("系统没有提供") { throw Skip("这个系统不能列出应用的功能") }
         page("基本"); act("press home"); until("没有回到桌面") { front() != PROBE }
         step("列得出应用提供的功能") { val all = offered(); check(all.size == 4 && all.first { it.id.endsWith("addToCart") }.parameters.any { "整数" in it }) { "$all" } }
         step("不打开应用就能查到") { val o = call("queryStock", "{\"item\":\"牛肉饭\"}"); check(o.ok && "7 份" in o.data.orEmpty() && state("queries") == "1") { "$o" }; check(front() != PROBE) { "应用被打开了" } }

@@ -13,7 +13,9 @@
 | `drag X1 Y1 X2 Y2 [毫秒]` | 按住，等它浮起后再移动 |
 | `scroll up\|down\|left\|right [X Y]` | 滚动，可以指定从哪里开始 |
 | `zoom in\|out` | 双指缩放 |
-| `type "文字"`、`type #N "文字"` | 输入 |
+| `type "文字"` | 在光标处输入 |
+| `type #N "文字"` | 把这个输入框的内容换成这段文字 |
+| `list` | 把整页从头到尾读出来，包括要滚动才看得到的，以及每个开关的状态 |
 | `press 按键` | `back` `home` `recents` `enter` `delete` `tab` `space` `escape` `up` `down` `left` `right` `page_up` `page_down` `notifications` `volume_up` `volume_down` `select_all` `copy` `cut` `paste` |
 
 ## 打开和等待
@@ -23,7 +25,24 @@
 | `open "应用名或包名"` | 打开应用 |
 | `open "https://…"`、`open "mailto:…"` | 用系统默认应用打开 |
 | `call "包名/功能编号" {"参数":值}` | 直接调用应用自己提供的功能，不打开它。需要增强权限和支持 AppFunctions 的系统 |
+| `call "android/功能" {"参数":值}` | 安卓系统自带的能力，见下。不需要增强权限 |
 | `wait 毫秒`、`wait "文字" [毫秒]` | 等一段时间，或等文字出现 |
+
+### 安卓系统自带的能力
+
+| 功能 | 参数 | 作用 |
+|---|---|---|
+| `set_alarm` | `hour` `minute`，可加 `label` `days` | 设好闹钟 |
+| `set_timer` | `seconds`，可加 `label` | 开始倒计时 |
+| `set_volume` | `which`：`media` `alarm` `ring` `call`；`percent` | 调音量 |
+| `flashlight` | `on` | 开关手电筒 |
+| `open_settings` | `page`：`display` `bluetooth` `wifi` `about` 等 | 直接打开设置里的某一页 |
+| `write_message` | `number` `text` | 打开短信并填好，不发送 |
+| `new_contact` | `name`，可加 `phone` | 打开新建联系人并填好，不保存 |
+| `dial` | `number` | 打开拨号盘并填好，不拨出 |
+| `find_place` | `place` | 在地图应用里查地点 |
+
+例如：`call "android/set_volume" {"which":"alarm","percent":50}`
 
 ## 图片和媒体
 
