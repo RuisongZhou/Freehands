@@ -259,7 +259,9 @@ class Atoms(private val context: Context, private val display: Int) {
         step("清除标注") { act("clear"); until("还有残留") { changed() < 1500 } }
         step("执行光圈") {
             if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
-            act("wait 700"); val hidden = sides(clean, Hands.capture(display, 4096)!!)
+            until("清除标注后光圈没有消失") { !Glow.shown }
+            val off = Hands.capture(display, 4096)!!
+            act("wait 700"); val hidden = sides(off, Hands.capture(display, 4096)!!)
             check(Glow.shown) { "执行时没有光圈" }; check(hidden.all { it < 0.1 }) { "光圈进了截图：$hidden" }
             until("做完后光圈没有消失") { !Glow.shown }
             // Coming and going at every moment of its life.
@@ -267,7 +269,7 @@ class Atoms(private val context: Context, private val display: Int) {
             until("反复开关后光圈没有消失") { !Glow.shown }
             Glow.inCaptures = true
             try {
-                act("wait 700"); val seen = sides(clean, Hands.capture(display, 4096)!!); shot("光圈")
+                act("wait 700"); val seen = sides(off, litFrames()); shot("光圈")
                 check(seen.all { it > 0.6 }) { "光圈没有覆盖四边：$seen" }
                 val t = SystemClock.uptimeMillis(); Hands.stop("测试"); until("停止后光圈还在") { !Glow.shown }
                 check(SystemClock.uptimeMillis() - t < 600) { "停止后 ${SystemClock.uptimeMillis() - t} 毫秒才熄灭" }
@@ -281,7 +283,7 @@ class Atoms(private val context: Context, private val display: Int) {
                 page("控件")  // lit in portrait, still lit while the screen turns
                 act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
                 act("wait 900"); shot("光圈-横屏")
-                Hands.capture(display, 4096)!!
+                litFrames()
             } finally { Glow.inCaptures = false }
             until("光圈没有消失") { !Glow.shown }
             val off = Hands.capture(display, 4096)!!
@@ -838,12 +840,22 @@ class Atoms(private val context: Context, private val display: Int) {
 
     // ---------------------------------------------------------------- helpers
 
-    private fun sides(before: Bitmap, after: Bitmap): List<Double> {
-        check(before.width == after.width && before.height == after.height)
+    private fun litFrames(): List<Bitmap> {
+        val first = Hands.capture(display, 4096)!!
+        act("wait 1200")
+        return listOf(first, Hands.capture(display, 4096)!!)
+    }
+
+    private fun sides(before: Bitmap, after: Bitmap) = sides(before, listOf(after))
+
+    private fun sides(before: Bitmap, frames: List<Bitmap>): List<Double> {
+        check(frames.all { before.width == it.width && before.height == it.height })
         fun changed(x: Int, y: Int): Boolean {
             val old = before.getPixel(x, y)
-            val now = after.getPixel(x, y)
-            return maxOf(abs(Color.red(old) - Color.red(now)), abs(Color.green(old) - Color.green(now)), abs(Color.blue(old) - Color.blue(now))) > 24
+            return frames.any {
+                val now = it.getPixel(x, y)
+                maxOf(abs(Color.red(old) - Color.red(now)), abs(Color.green(old) - Color.green(now)), abs(Color.blue(old) - Color.blue(now))) > 24
+            }
         }
         val down = (before.height / 4 until before.height * 3 / 4 step 20).toList()
         val across = (before.width / 4 until before.width * 3 / 4 step 20).toList()
