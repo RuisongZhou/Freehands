@@ -43,6 +43,8 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** How one line went. `ask` holds the reason when the user has to be told first and may cancel; nothing was sent then. */
 data class Outcome(
@@ -82,7 +84,8 @@ object Hands {
     private const val FRONT_AWAKE_MS = 60_000L
     private lateinit var context: Context
     private val epoch = AtomicInteger()
-    private val turn = Any()
+    private val turn = ReentrantLock()
+    @Volatile private var reservation: (() -> Unit)? = null
 
     /** Set by the self check to prove each tier alone. */
     @Volatile var only: Tier? = null
@@ -91,6 +94,72 @@ object Hands {
     val lastStop: StateFlow<String?> = stops
     private val executing = MutableStateFlow(false)
     val running: StateFlow<Boolean> = executing
+
+    private val reserved = MutableStateFlow(false)
+    internal val occupied: StateFlow<Boolean> = reserved
+    internal val generation get() = epoch.get()
+
+    internal fun reserve(mine: Int, stop: () -> Unit): Boolean {
+        if (!turn.tryLock()) return false
+        try {
+            if (reservation != null || only != null || executing.value) return false
+            reservation = stop
+            if (mine != epoch.get()) {
+                reservation = null
+                return false
+            }
+            reserved.value = true
+            executing.value = true
+            Glow.begin()
+            return true
+        } finally { turn.unlock() }
+    }
+
+    internal fun release(stop: () -> Unit) = turn.withLock {
+        if (reservation === stop) {
+            reservation = null
+            reserved.value = false
+            executing.value = false
+            Glow.end()
+        }
+    }
+
+    internal fun run(owner: () -> Unit, action: Action, target: Node?, nodes: List<Node>, ready: () -> Boolean): Outcome {
+        val service = access ?: return Outcome(false, refused = true)
+        val display = Display.DEFAULT_DISPLAY
+        fun active() = reservation === owner && ready()
+        val accepted = when (action) {
+            is Action.Open -> {
+                val intent = service.packageManager.getLaunchIntentForPackage(action.app)
+                    ?.takeIf { it.component?.packageName == action.app } ?: return Outcome(false, refused = true)
+                if (!active()) return Outcome(false, refused = true)
+                service.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }
+            is Action.TapElement -> {
+                val node = target ?: return Outcome(false, refused = true)
+                val button = nodes.lastOrNull {
+                    node.at in it.at..it.end && it.packageName == node.packageName && (it.clickable || it.editable)
+                } ?: return Outcome(false, refused = true)
+                val related = nodes.filter { it.at in button.at..button.end || it.contains(node.centerX, node.centerY) }
+                SafetyRules.reason(related)?.let { return Outcome(false, ask = it) }
+                if (button.dead || related.any { it.password }) return Outcome(false, refused = true)
+                service.click(display, button, alive = ::active, exact = true)
+            }
+            is Action.Type -> {
+                if (target == null || !target.editable || !target.focused || target.password) return Outcome(false, refused = true)
+                service.insertText(display, action.text, target, ::active)
+            }
+            is Action.Scroll -> service.turn(display, action.direction == Direction.DOWN, ::active) == true
+            is Action.Press -> when (action.key) {
+                Key.BACK -> active() && service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                Key.HOME -> active() && service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+                else -> false
+            }
+            else -> false
+        }
+        return Outcome(accepted)
+    }
 
     fun init(app: Context) {
         context = app
@@ -109,6 +178,7 @@ object Hands {
     /** Voids the lines sent so far; whoever sent them may send new ones. */
     fun interrupt() {
         epoch.incrementAndGet()
+        reservation?.invoke()
         runCatching { ShellLink.service.value?.cancel() }
         Speech.stop()
     }
@@ -249,7 +319,8 @@ object Hands {
         val lit = displayId == Display.DEFAULT_DISPLAY && !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         if (lit) Glow.begin()
         return try {
-            synchronized(turn) {
+            turn.withLock {
+                if (reservation != null) return Outcome(false, detail = "前台正在被占用，请先停止操作", refused = true)
                 executing.value = true
                 try { inTurn(action, displayId, confirmed, mine, quick) } finally { executing.value = false }
             }

@@ -35,6 +35,7 @@ data class Node(
     val filled: Boolean = false,
     val windowId: Int = -1,
     val viewId: String? = null,
+    val selection: Pair<Int, Int>? = null,
 ) {
     val centerX get() = (left + right) / 2
     val centerY get() = (top + bottom) / 2

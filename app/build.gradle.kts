@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val withRuntime = providers.gradleProperty("agentRuntimeDir").isPresent
+
 android {
     namespace = "dev.freehands"
     compileSdk {
@@ -17,6 +19,14 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+    }
+
+    if (withRuntime) {
+        flavorDimensions += "integration"
+        productFlavors.create("runtime") {
+            dimension = "integration"
+            minSdk = 34
+        }
     }
 
     buildFeatures {
@@ -42,6 +52,7 @@ android {
 }
 
 dependencies {
+    if (withRuntime) implementation("agent-runtime-service:service-sdk")
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.13.1")

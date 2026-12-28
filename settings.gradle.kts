@@ -20,3 +20,8 @@ dependencyResolutionManagement {
 
 rootProject.name = "Freehands"
 include(":app", ":probe")
+
+providers.gradleProperty("agentRuntimeDir").orNull?.let {
+    includeBuild(it)
+    include(":runtime-check")
+}

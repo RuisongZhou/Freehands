@@ -90,7 +90,7 @@ class HandsService : AccessibilityService() {
         return (if ('<' in label) label.replace(TAGS, "") else label).trim()
     }
 
-    fun nodes(displayId: Int): List<Node> {
+    fun nodes(displayId: Int, onlyWindow: Int? = null): List<Node> {
         val out = ArrayList<Node>()
         val rect = Rect()
         fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean, window: Int) {
@@ -109,6 +109,8 @@ class HandsService : AccessibilityService() {
                     dead = !info.isEnabled, level = info.rangeInfo?.takeIf { "Seek" in (info.className ?: "") && it.max > it.min }?.let { ((it.current - it.min) * 100 / (it.max - it.min)).toInt() },
                     filled = info.isEditable && !info.isPassword && !info.isShowingHintText && !info.text.isNullOrBlank(),
                     windowId = info.windowId, viewId = info.viewIdResourceName,
+                    selection = if (onlyWindow != null && info.isEditable && info.isFocused && !info.isPassword)
+                        info.textSelectionStart to info.textSelectionEnd else null,
                 )
             }
             val inPage = web || info.className?.endsWith("WebView") == true
@@ -116,6 +118,7 @@ class HandsService : AccessibilityService() {
             if (kept) out[mine] = out[mine].copy(end = out.size - 1)
         }
         shown(displayId).forEachIndexed { i, window ->
+            if (onlyWindow != null && (window.id != onlyWindow || !window.isFocused)) return@forEachIndexed
             // The window itself, without a name: it takes touches where it has nothing to read, as a keyboard does.
             val frame = out.size
             window.getBoundsInScreen(rect)
@@ -285,7 +288,7 @@ class HandsService : AccessibilityService() {
     }
 
     /** Presses the element itself, so no window that slid over it can take the tap. */
-    fun click(displayId: Int, target: Node, long: Boolean = false, alive: () -> Boolean): Boolean {
+    fun click(displayId: Int, target: Node, long: Boolean = false, alive: () -> Boolean, exact: Boolean = false): Boolean {
         val rect = Rect()
         fun find(info: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             info.getBoundsInScreen(rect)
@@ -304,19 +307,28 @@ class HandsService : AccessibilityService() {
             if (long && node.isLongClickable) return node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
             if (!long && node.isClickable) return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (!long && node.isEditable) return node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (exact) return false
             node = node.parent
         }
         return false
     }
 
     /** Puts text at the cursor of the focused field. */
-    fun insertText(displayId: Int, text: String): Boolean {
+    fun insertText(displayId: Int, text: String, expected: Node? = null, alive: () -> Boolean = { true }): Boolean {
         val field = focusedField(displayId)?.takeIf { it.isEditable && !it.isPassword } ?: return false
+        if (expected != null) {
+            val rect = Rect().also(field::getBoundsInScreen)
+            if (field.windowId != expected.windowId || field.packageName?.toString() != expected.packageName ||
+                field.viewIdResourceName != expected.viewId || label(field) != expected.label ||
+                expected.selection != (field.textSelectionStart to field.textSelectionEnd) ||
+                rect != Rect(expected.left, expected.top, expected.right, expected.bottom) || !field.isEnabled || !field.isVisibleToUser
+            ) return false
+        }
         val now = if (field.isShowingHintText) "" else field.text?.toString().orEmpty()
         val a = field.textSelectionStart.takeIf { it in 0..now.length } ?: now.length
         val b = field.textSelectionEnd.takeIf { it in 0..now.length } ?: now.length
         val from = minOf(a, b)
-        return setText(field, now.replaceRange(from, maxOf(a, b), text), from + text.length)
+        return alive() && setText(field, now.replaceRange(from, maxOf(a, b), text), from + text.length, alive)
     }
 
     /** Puts text in the focused field in place of what it holds. */
@@ -353,11 +365,11 @@ class HandsService : AccessibilityService() {
     fun clipboard(displayId: Int, action: Int): Boolean =
         focusedField(displayId)?.takeIf { !it.isPassword }?.performAction(action) == true
 
-    private fun setText(field: AccessibilityNodeInfo, text: String, cursor: Int): Boolean {
+    private fun setText(field: AccessibilityNodeInfo, text: String, cursor: Int, alive: () -> Boolean = { true }): Boolean {
         val set = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         })
-        if (set) field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+        if (set && alive()) field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
         })

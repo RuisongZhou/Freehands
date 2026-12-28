@@ -97,6 +97,13 @@ private fun Home() {
             else -> "还不能操作手机，先开启下面任意一项"
         }
         Text(status, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        val occupied by Hands.occupied.collectAsState()
+        if (occupied) {
+            Section("Runtime 正在使用前台", "停止后，当前会话将不能再读取或操作界面。") {
+                Button({ Hands.stop("应用里的停止按钮") }) { Text("停止并收回前台") }
+            }
+            return@Column
+        }
         LiveCard(access != null, shell != null)
         BasicCard(access, shell != null)
         EnhancedCard(shell != null)

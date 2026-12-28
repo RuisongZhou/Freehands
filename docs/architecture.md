@@ -29,6 +29,8 @@ flowchart TD
 | `check/` | 自检 |
 | `probe/` | 靶子应用，记录自己真正收到了什么 |
 
+[Runtime 版](runtime.md)在 `app/src/runtime/` 增加 `PhoneUseService`。它把结构化请求转成受限的 `Action`，通过 `Hands.run` 的会话入口操作无障碍控件，不经过实时模型。前台占用覆盖读屏和操作之间的间隔，和本地命令共用停止入口。
+
 ## 助手进程
 
 助手以 `shell` 身份（uid 2000）运行，代码来自已安装的 Freehands APK，由 `app_process` 启动。

@@ -56,6 +56,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 小米手机要先在开发者选项里打开"USB 安装"和"USB 调试（安全设置）"，保持解锁，并在弹窗里点"继续安装"。
 
+如需让 AgentRuntimeService 调用 Freehands，另有[可选的 Runtime 版](docs/runtime.md)（Android 14 以上）。普通版不依赖 Runtime，也不导出前台操作服务。
+
 ## 开始使用
 
 ### 1. 开启权限
