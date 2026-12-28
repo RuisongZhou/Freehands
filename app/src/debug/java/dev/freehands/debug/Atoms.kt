@@ -881,7 +881,7 @@ class Atoms(private val context: Context, private val display: Int) {
 
     private fun page(name: String) {
         val shell = ShellLink.service.value
-        if (shell != null && (display != Display.DEFAULT_DISPLAY || front() != PROBE)) shell.forceStop(PROBE)
+        if (shell != null && display != Display.DEFAULT_DISPLAY) shell.forceStop(PROBE)
         else if (state("alive") == "1") {
             tell("quit"); until("靶子没有退出") { state("alive") != "1" }; tell("reset")
         }
