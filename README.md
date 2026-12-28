@@ -6,12 +6,13 @@
 
 <p align="center">Android 13+ · Kotlin · <a href="LICENSE">MIT</a></p>
 
-Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视频和查网页。你可以打字或说话下指令，由 [Qwen 实时模型](https://help.aliyun.com/zh/model-studio/realtime)理解并操作；也可以不接模型，直接用一行行命令控制。
+Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视频和查网页。你可以打字或说话下指令，由 [Qwen 实时模型](https://help.aliyun.com/zh/model-studio/realtime)理解并操作；也可以直接写命令，或让已授权的智能体通过 [AgentRuntimeService](docs/runtime.md) 操作前台窗口。
 
 ## 目录
 
 - [能做什么](#能做什么)
 - [安装](#安装)
+- [让智能体调用 Freehands](#让智能体调用-freehands)
 - [开始使用](#开始使用)
 - [停止](#停止)
 - [安全和隐私](#安全和隐私)
@@ -47,7 +48,16 @@ Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视�
 
 ## 安装
 
-目前需要自己编译。准备 JDK 17 以上和 Android SDK（平台 37.2），手机为 Android 13 以上，在 Android 16 和 17 上测试过。
+从 [GitHub Releases](https://github.com/RuisongZhou/Freehands/releases) 下载 APK。两个版本包名都是 `dev.freehands`，只装一个：
+
+| 用途 | 文件名末尾 | 系统要求 |
+|---|---|---|
+| 在 Freehands 里说话、打字或写命令 | `-standard.apk` | Android 13 及以上 |
+| 还要让智能体通过 AgentRuntimeService 调用，例如在麒麟100上操作系统设置 | `-runtime.apk` | Android 14 及以上，平台与 Freehands 签名相同 |
+
+[0.1.0 RC 1](https://github.com/RuisongZhou/Freehands/releases/tag/v0.1.0-rc.1) 使用开发测试证书。签名不匹配时不能覆盖安装，请先核对安装包来源，不要直接卸载或清除数据。
+
+也可以自己编译普通版。准备 JDK 17 以上和 Android SDK（平台 37.2）：
 
 ```sh
 ./gradlew :app:assembleDebug
@@ -56,11 +66,23 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 小米手机要先在开发者选项里打开"USB 安装"和"USB 调试（安全设置）"，保持解锁，并在弹窗里点"继续安装"。
 
-如需让 AgentRuntimeService 调用 Freehands，另有[可选的 Runtime 版](docs/runtime.md)（Android 14 以上）。普通版不依赖 Runtime，也不导出前台操作服务。
+## 让智能体调用 Freehands
+
+如果你只用普通版，跳到[开始使用](#开始使用)。接入 Runtime 不用开启无线调试，也不用在 Freehands 里填 API Key 或启动实时模式。
+
+1. 在同一台设备上安装 AgentRuntimeService、「Runtime 管理」和 Freehands **Runtime 版**。打开 Freehands，开启无障碍服务，建议允许通知以便随时停止。
+2. 在「Runtime 管理」确认 Freehands 服务可用。智能体已配对时，进入「智能体接入」→ 选择该智能体 →「修改服务」，保留已有勾选，另选 Freehands 并保存。首次连接见[配对与授权](docs/runtime.md#配对与授权)。
+3. 确认该智能体显示「已连接」，且「可用服务」包含 Freehands。在智能体的对话框里试一句：
+
+   > 只用 Freehands 打开系统设置，读屏确认后回到桌面，最后释放前台。不要修改设置，不要复述屏幕内容。
+
+屏幕边缘的光圈表示前台正被占用。需要接管时，点 Freehands 里的「停止并收回前台」。[查看 MCP 配置、接口示例和排错方法](docs/runtime.md)。
 
 ## 开始使用
 
 ### 1. 开启权限
+
+基础档只需在系统设置里开启 Freehands 无障碍服务。下面的无线调试配对只用于增强档，和智能体授权是两件事。
 
 1. 在系统设置的"关于手机"里连点版本号，打开开发者选项，并连上 Wi-Fi。
 2. 打开 Freehands，点"开始配对"，在"无线调试"里选"使用配对码配对设备"（小米叫"输入配对码配对设备"）。
@@ -106,9 +128,10 @@ Freehands 直接操作你正在用的屏幕，期间屏幕四周有一圈流动�
 
 ## 安全和隐私
 
-- **默认直接做，不用你批准**：包括系统权限弹窗和应用第一次使用时的条款页。付款、发送、删除、安装和提交网页表单之前，屏幕下方会提示 3 秒，你可以点“取消”；**不取消就会继续，付款也一样**。
+- **本地命令和实时模式**：默认直接操作，包括系统权限弹窗和应用第一次使用时的条款页。付款、发送、删除、安装和提交网页表单之前，屏幕下方会提示 3 秒，你可以点“取消”；**不取消就会继续，付款也一样**。
+- **Runtime 调用**：只授权给可信的智能体。它可以读取前台应用的控件文字，文字可能包含个人信息，后续如何处理取决于智能体。Runtime 接口不提供截图，识别为敏感的点击会直接拒绝，不会等待 3 秒后放行。
 - **不碰密码**：不读取密码框，也不往里面输入。受保护的页面在截图里是黑的。
-- **画面去哪里**：只有开启实时模式后，才会把处理期间屏幕上的控件文字发给阿里云的模型，需要看图时再加一张截图；调用应用的功能时，它返回的内容（例如查到的联系人、短信、日程）也会发过去，还会发送手机上有哪些功能可用；打开麦克风后，声音会一直发送。不接模型时，内容不离开手机。
+- **实时模式**：Freehands 会把处理期间屏幕上的控件文字发给阿里云的模型，需要看图时再加一张截图；调用应用的功能时，它返回的内容（例如查到的联系人、短信、日程）也会发过去，还会发送手机上有哪些功能可用；打开麦克风后，声音会一直发送。
 - **记住的做法**：只记哪一类事、点了哪些按钮。你的原话、姓名、号码、地点和输入的内容在存下来之前就隐去；用模型判断时可能有漏网的，在“实时模式”里可以查看和清空。它们存在手机上，不参与备份；用实时模式时会发给阿里云的模型参考。
 - **密钥**：由手机的 Keystore 加密保存，只发给阿里云的模型接口。
 
@@ -129,6 +152,8 @@ Freehands 直接操作你正在用的屏幕，期间屏幕四周有一圈流动�
 哪些测过、哪些没测过，见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
+
+下面的 `scripts/test.py` 默认安装普通调试版，可能覆盖同签名的 Runtime 版。请指定专用测试设备；要验证 Runtime 接口，请使用[接入测试客户端](docs/runtime.md#复测)。
 
 ```sh
 scripts/test.py                    # 编译、安装，在所有连接的设备上同时测全部能力
@@ -158,6 +183,7 @@ docs/      设计、命令和验证记录
 | [design.md](docs/design.md) | 设计：目标、取舍、安全模型、图标 |
 | [architecture.md](docs/architecture.md) | 代码结构和踩过的坑 |
 | [realtime.md](docs/realtime.md) | 实时画面、语音与操控 |
+| [runtime.md](docs/runtime.md) | AgentRuntimeService 安装、授权、MCP 调用与排错 |
 | [commands.md](docs/commands.md) | 全部命令 |
 | [verification.md](docs/verification.md) | 验证记录 |
 
