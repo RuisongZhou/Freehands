@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -12,6 +13,7 @@ import android.graphics.drawable.Icon
 import android.os.IBinder
 import android.util.Log
 import dev.freehands.R
+import dev.freehands.shell.ShellGrant
 import dev.freehands.shell.ShellLink
 import dev.freehands.ui.MainActivity
 
@@ -50,9 +52,25 @@ class StatusService : Service() {
     }
 
     companion object {
-        private const val CHANNEL = "status"
+        internal const val CHANNEL = "status"
         private const val STOP = "stop"
         private const val OFF = "off"
+        private const val BASIC_ID = 4
+
+        fun channelBlocked(context: Context) = context.getSystemService(NotificationManager::class.java)
+            .getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+
+        fun basic(context: Context, show: Boolean) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (!show) return manager.cancel(BASIC_ID)
+            if (!Granted.has(context, ShellGrant.NOTIFICATIONS) || channelBlocked(context)) return
+            manager.createNotificationChannel(NotificationChannel(CHANNEL, "运行状态", NotificationManager.IMPORTANCE_LOW))
+            val stop = PendingIntent.getBroadcast(context, 0, Intent(context, StopReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
+            val icon = Icon.createWithResource(context, R.drawable.ic_hand)
+            manager.notify(BASIC_ID, Notification.Builder(context, CHANNEL).setSmallIcon(icon).setOngoing(true)
+                .setContentTitle("Freehands 正在执行命令").setOnlyAlertOnce(true)
+                .addAction(Notification.Action.Builder(icon, "停止操作", stop).build()).build())
+        }
 
         fun start(context: Context) {
             // From the background the system may refuse; the helper works without the notification.
@@ -64,4 +82,8 @@ class StatusService : Service() {
             context.stopService(Intent(context, StatusService::class.java))
         }
     }
+}
+
+class StopReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) = Hands.stop("通知里的停止按钮")
 }

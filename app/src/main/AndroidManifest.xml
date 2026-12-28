@@ -117,6 +117,8 @@
             android:exported="true"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
+        <receiver android:name=".control.StopReceiver" android:exported="false" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="false">

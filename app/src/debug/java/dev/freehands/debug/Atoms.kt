@@ -251,9 +251,9 @@ class Atoms(private val context: Context, private val display: Int) {
         }
         step("回答卡片") { act("answer \"先选规格，再点提交。\""); until("没有卡片") { changed() > 3000 } }
         step("标注不挡操作") { act("tap \"点我\""); expect("taps", "1") }
+        step("清除标注") { act("clear"); until("还有残留") { changed() < 1500 } }
         step("执行光圈") {
             if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
-            act("clear")
             act("wait 700"); val hidden = edges()
             check(Glow.shown) { "执行时没有光圈" }; check(hidden < 0.1) { "光圈进了截图：$hidden" }
             until("做完后光圈没有消失") { !Glow.shown }
@@ -280,7 +280,6 @@ class Atoms(private val context: Context, private val display: Int) {
             act("wait 700"); val hidden = edges(); check(hidden < 0.1) { "横屏时光圈进了截图：$hidden" }
             page("基本"); until("没有转回竖屏") { Hands.size(display)!!.let { it[0] < it[1] } || wide }
         }
-        step("清除标注") { act("tap \"基本\""); act("clear"); until("还有残留") { changed() < 1500 } }
     }
 
     private fun speech() = step("朗读（写入文件，不出声）") {

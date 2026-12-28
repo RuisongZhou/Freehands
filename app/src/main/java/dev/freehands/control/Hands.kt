@@ -88,6 +88,8 @@ object Hands {
 
     private val stops = MutableStateFlow<String?>(null)
     val lastStop: StateFlow<String?> = stops
+    private val executing = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = executing
 
     fun init(app: Context) {
         context = app
@@ -245,7 +247,12 @@ object Hands {
         val mine = epoch.get()
         val lit = displayId == Display.DEFAULT_DISPLAY && !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         if (lit) Glow.begin()
-        return try { synchronized(turn) { inTurn(action, displayId, confirmed, mine, quick) } } finally { if (lit) Glow.end() }
+        return try {
+            synchronized(turn) {
+                executing.value = true
+                try { inTurn(action, displayId, confirmed, mine, quick) } finally { executing.value = false }
+            }
+        } finally { if (lit) Glow.end() }
     }
 
     private fun inTurn(action: Action, displayId: Int, confirmed: Boolean, mine: Int, quick: Boolean): Outcome {

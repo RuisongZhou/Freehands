@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import dev.freehands.access.HandsService
 import dev.freehands.adb.AdbLink
 import dev.freehands.adb.PairingService
@@ -55,6 +56,7 @@ import dev.freehands.check.SelfCheck
 import dev.freehands.control.Granted
 import dev.freehands.control.Hands
 import dev.freehands.control.Outcome
+import dev.freehands.control.StatusService
 import dev.freehands.live.Caption
 import dev.freehands.shell.ShellGrant
 import dev.freehands.shell.ShellLink
@@ -101,7 +103,7 @@ private fun Home() {
         }
         Text(status, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
         LiveCard(access != null, shell != null)
-        BasicCard(access != null)
+        BasicCard(access != null, shell != null)
         EnhancedCard(shell != null)
         if (shell != null) GrantsCard()
         CheckCard(access != null, shell != null)
@@ -121,13 +123,30 @@ internal fun Section(title: String, note: String, content: @Composable () -> Uni
 }
 
 @Composable
-private fun BasicCard(on: Boolean) {
+private fun BasicCard(on: Boolean, enhanced: Boolean) {
     val context = LocalContext.current
     Section("基础权限", if (on) "无障碍服务已开启：可以读控件、点击、滑动、输入和截图。" else "开启无障碍服务，就能读控件、点击、滑动、输入和截图。") {
         if (!on) Button({
             val name = ComponentName(context, HandsService::class.java).flattenToString()
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).putExtra(":settings:fragment_args_key", name))
         }) { Text("去开启") }
+        if (on && !enhanced) {
+            var allowed by remember { mutableStateOf(false) }
+            var blocked by remember { mutableStateOf(false) }
+            LifecycleResumeEffect(Unit) {
+                allowed = Granted.has(context, ShellGrant.NOTIFICATIONS)
+                blocked = StatusService.channelBlocked(context)
+                onPauseOrDispose { }
+            }
+            val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it }
+            if (!allowed) OutlinedButton({ notify.launch(android.Manifest.permission.POST_NOTIFICATIONS) }) {
+                Text("允许从通知栏停止操作")
+            } else if (blocked) OutlinedButton({
+                context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, StatusService.CHANNEL))
+            }) { Text("开启运行状态通知") }
+        }
     }
 }
 

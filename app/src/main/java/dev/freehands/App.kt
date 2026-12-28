@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
+import dev.freehands.access.HandsService
 import dev.freehands.adb.AdbLink
 import dev.freehands.control.Hands
 import dev.freehands.control.StatusService
@@ -20,6 +21,9 @@ import dev.freehands.shell.ShellLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.map
@@ -36,6 +40,15 @@ class App : Application() {
         scope.launch {
             // Show the notification with its Stop button for as long as the helper is on.
             ShellLink.service.collect { if (it != null) StatusService.start(this@App) else StatusService.stop(this@App) }
+        }
+        scope.launch {
+            combine(Hands.running, HandsService.service, ShellLink.service, LiveSession.state) { running, access, shell, live ->
+                running && access != null && shell == null && live == LiveState.OFF
+            }.distinctUntilChanged().collectLatest { show ->
+                if (show) delay(500)
+                runCatching { StatusService.basic(this@App, show) }
+                    .onFailure { Log.w("Freehands", "basic stop notification", it) }
+            }
         }
     }
 
