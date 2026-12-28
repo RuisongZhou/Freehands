@@ -15,6 +15,14 @@ class TargetTest {
     private fun button(label: String, x: Int = 0, y: Int = 0, w: Int = 100, h: Int = 40) =
         Node(label, "Button", x, y, x + w, y + h, clickable = true)
 
+    @Test fun aControlUnderAnotherWindowIsNeverTheFallback() {
+        val behind = button("底层").copy(window = 1, at = 3)
+        val cover = Node("", "Window", 0, 0, 100, 40)
+        assertNull(Nodes.touchTarget(listOf(behind, cover), 50, 20))
+        val top = button("上层").copy(at = 2)
+        assertEquals(top, Nodes.touchTarget(listOf(behind, cover, top), 50, 20))
+    }
+
     @Test fun exactLabelWinsOverLongerOnes() {
         val nodes = listOf(button("设置中心"), button("设置", y = 100))
         assertEquals(100, (Nodes.find(nodes, "设置") as Nodes.Match.One).node.top)

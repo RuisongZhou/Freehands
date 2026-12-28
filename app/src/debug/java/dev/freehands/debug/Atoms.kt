@@ -188,7 +188,12 @@ class Atoms(private val context: Context, private val display: Int) {
             val s = node("播放进度"); val w = s.right - s.left; val from = s.left + 60 + (w - 120) * number("position").toInt() / 12000
             act("swipe $from ${s.centerY} ${s.left + w / 4} ${s.centerY} 500"); until("位置 ${state("position")}") { number("position") in 1500.0..4000.0 }
         }
-        step("全屏") { act("tap \"全屏\""); expect("fullscreen", "true"); until("画面没有铺满") { val v = node("视频画面"); v.bottom - v.top > 1000 } }
+        step("全屏") {
+            val button = Hands.elements(display).orEmpty().indexOfFirst { it.label == "全屏" && it.packageName == PROBE }
+            check(button >= 0) { "没有找到播放器的全屏按钮" }
+            act("tap #${button + 1}"); expect("fullscreen", "true")
+            until("画面没有铺满播放器") { node("视频画面").bottom >= node("退出全屏").bottom }
+        }
     }
 
     private fun browser() = TestSite(context).use { site ->
@@ -254,30 +259,35 @@ class Atoms(private val context: Context, private val display: Int) {
         step("清除标注") { act("clear"); until("还有残留") { changed() < 1500 } }
         step("执行光圈") {
             if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
-            act("wait 700"); val hidden = edges()
-            check(Glow.shown) { "执行时没有光圈" }; check(hidden < 0.1) { "光圈进了截图：$hidden" }
+            act("wait 700"); val hidden = sides(clean, Hands.capture(display, 4096)!!)
+            check(Glow.shown) { "执行时没有光圈" }; check(hidden.all { it < 0.1 }) { "光圈进了截图：$hidden" }
             until("做完后光圈没有消失") { !Glow.shown }
             // Coming and going at every moment of its life.
             repeat(8) { n -> act("wait 1"); SystemClock.sleep(n * 70L); Hands.stop("测试"); SystemClock.sleep(n * 37L % 260) }
             until("反复开关后光圈没有消失") { !Glow.shown }
             Glow.inCaptures = true
             try {
-                act("wait 700"); val seen = edges(); shot("光圈"); check(seen > 0.3) { "屏幕四周没有颜色：$seen" }
+                act("wait 700"); val seen = sides(clean, Hands.capture(display, 4096)!!); shot("光圈")
+                check(seen.all { it > 0.6 }) { "光圈没有覆盖四边：$seen" }
                 val t = SystemClock.uptimeMillis(); Hands.stop("测试"); until("停止后光圈还在") { !Glow.shown }
                 check(SystemClock.uptimeMillis() - t < 600) { "停止后 ${SystemClock.uptimeMillis() - t} 毫秒才熄灭" }
             } finally { Glow.inCaptures = false }
         }
         step("横屏时的光圈") {
             if (display != android.view.Display.DEFAULT_DISPLAY) throw Skip("光圈只在主屏幕上")
+            until("上一次光圈没有消失") { !Glow.shown }
             Glow.inCaptures = true
-            try {
+            val lit = try {
                 page("控件")  // lit in portrait, still lit while the screen turns
                 act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
                 act("wait 900"); shot("光圈-横屏")
-                val sides = sides(); check(sides.all { it > 0.3 }) { "左右上下的颜色：$sides" }
+                Hands.capture(display, 4096)!!
             } finally { Glow.inCaptures = false }
             until("光圈没有消失") { !Glow.shown }
-            act("wait 700"); val hidden = edges(); check(hidden < 0.1) { "横屏时光圈进了截图：$hidden" }
+            val off = Hands.capture(display, 4096)!!
+            val changes = sides(off, lit); check(changes.all { it > 0.6 }) { "横屏光圈没有覆盖四边：$changes" }
+            act("wait 700"); val hidden = sides(off, Hands.capture(display, 4096)!!)
+            check(Glow.shown && hidden.all { it < 0.1 }) { "横屏时光圈状态异常：$hidden" }
             page("基本"); until("没有转回竖屏") { Hands.size(display)!!.let { it[0] < it[1] } || wide }
         }
     }
@@ -391,6 +401,8 @@ class Atoms(private val context: Context, private val display: Int) {
         context.getSharedPreferences("caption", Context.MODE_PRIVATE).edit().clear().commit()
         page("基本")
         val clean = Hands.capture(display, 4096)!!
+        val wide = clean.width > clean.height
+        if (wide) context.getSharedPreferences("caption", Context.MODE_PRIVATE).edit().putInt("y", node("控件").top).commit()
         fun again() { LiveSession.state.value = LiveState.OFF; until("悬浮条没有收起") { Caption.at == null }; LiveSession.state.value = LiveState.LISTENING; until("悬浮条没有回来") { Caption.at != null }; SystemClock.sleep(700) }
         fun different(): Int { val bar = Caption.at!!; val now = Hands.capture(display, 4096)!!; var n = 0
             for (y in bar.top until bar.bottom step 4) for (x in bar.left until bar.right step 4) if (now.getPixel(x, y) != clean.getPixel(x, y)) n++
@@ -404,19 +416,31 @@ class Atoms(private val context: Context, private val display: Int) {
             }
             step("画出来了，但不进截图") {
                 Glow.inCaptures = true
-                try { again(); shot("悬浮条-样子"); check(different() > 3000) { "屏幕上没有画出来：${different()}" } } finally { Glow.inCaptures = false }
-                again(); check(different() < 200) { "截图里有 ${different()} 处不同" }
+                val samples = Caption.at!!.let { it.width() * it.height() / 16 }
+                try { again(); shot("悬浮条-样子"); check(different() > samples / 2) { "屏幕上没有画出来：${different()}" } } finally { Glow.inCaptures = false }
+                again(); check(different() < minOf(200, samples / 10)) { "截图里有 ${different()} 处不同" }
             }
             step("它上面的字不会被当成按钮") {
                 check(Hands.nodes(display).orEmpty().none { it.label == "点一下点我" || it.label == "停止" }) { "控件列表里有悬浮条" }
                 act("tap \"点我\""); expect("taps", "1")
             }
             step("不挡住下面的按钮") {
-                val tab = node("控件"); check(Caption.at!!.contains(tab.centerX, tab.centerY)) { "按钮没有被盖住，测不了：${Caption.at} $tab" }
-                act("tap ${tab.centerX} ${tab.centerY}"); expect("page", "控件")
+                val bar = checkNotNull(Caption.at)
+                val tab = Hands.nodes(display).orEmpty().firstOrNull {
+                    it.packageName == PROBE && it.label in listOf("控件", "图片", "视频", "拖放", "行程") && bar.contains(it.centerX, it.centerY)
+                } ?: error("没有盖住标签：$bar")
+                act("tap ${tab.centerX} ${tab.centerY}"); expect("page", tab.label)
                 until("让开后没有回来") { HandsService.service.value!!.sees(Caption.NAME) }
+                if (tab.label != "控件") { act("tap \"控件\""); expect("page", "控件") }
             }
-            step("点一下，弹出键盘") { finger("修改刚才说的话"); until("没有打开") { Caption.editing }; wait(6, { "键盘没有出来" }) { HandsService.service.value?.keyboardTop(display) != null }; SystemClock.sleep(900) }
+            val hardware = context.resources.configuration.keyboard != android.content.res.Configuration.KEYBOARD_NOKEYS &&
+                android.provider.Settings.Secure.getInt(context.contentResolver, "show_ime_with_hard_keyboard", 0) == 0
+            step(if (hardware) "点一下，硬键盘可输入" else "点一下，弹出键盘") {
+                finger("修改刚才说的话"); until("没有打开") { Caption.editing }
+                if (hardware) until("没有获得焦点") { HandsService.service.value?.fieldText(display) == "点一下点我" }
+                else wait(6, { "键盘没有出来" }) { HandsService.service.value?.keyboardTop(display) != null }
+                SystemClock.sleep(900)
+            }
             HandsService.service.value!!.let { s -> val full = Hands.capture(display); full?.let { b -> File(context.filesDir, "shots/悬浮条-修改.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 90, it) } } }
             step("改字，发送") {
                 val service = HandsService.service.value!!
@@ -433,14 +457,19 @@ class Atoms(private val context: Context, private val display: Int) {
             }
             step("收起、拖动、展开") {
                 until("没有回来") { Caption.at != null }; finger("收起"); until("没有收起") { Caption.at!!.width() < 300 }; SystemClock.sleep(500)
-                val c = Caption.at!!; val line = floatArrayOf(c.exactCenterX(), c.exactCenterY(), 300f, 1200f)
+                val c = Caption.at!!; val size = Hands.size(display)!!
+                val line = floatArrayOf(c.exactCenterX(), c.exactCenterY(), size[0] / 4f, size[1] / 2f)
                 val shell = ShellLink.service.value
-                if (shell != null) shell.swipe(shell.ticket(), display, line[0], line[1], line[2], line[3], 500)
-                else HandsService.service.value!!.gesture(display, 500, { true }, line)
-                until("没有拖动：${Caption.at}") { Caption.at!!.let { abs(it.centerY() - 1200) < 150 && it.centerX() < 500 } }; SystemClock.sleep(500)
-                finger("展开"); until("没有展开") { Caption.at!!.width() > 600 }
+                try {
+                    if (shell != null) shell.swipe(shell.ticket(), display, line[0], line[1], line[2], line[3], 500)
+                    else if (HandsService.service.value!!.controlsOnly) throw Skip("收起、展开用控件完成；拖动需要增强权限")
+                    else HandsService.service.value!!.gesture(display, 500, { true }, line)
+                    until("没有拖动：${Caption.at}") { Caption.at!!.let { abs(it.centerY() - line[3]) < 150 && abs(it.centerX() - line[2]) < 150 } }; SystemClock.sleep(500)
+                } finally {
+                    finger("展开"); until("没有展开") { Caption.at!!.width() > c.width() * 2 }
+                }
             }
-            step("转横屏后还在屏幕里") {
+            step(if (wide) "横屏下仍在屏幕里" else "转横屏后还在屏幕里") {
                 act("tap \"横屏\""); until("没有转成横屏") { Hands.size(display)!!.let { it[0] > it[1] } }
                 until("跑到屏幕外了：${Caption.at} ${Hands.size(display)!!.toList()}") { val b = Caption.at!!; val s = Hands.size(display)!!; b.left >= 0 && b.top >= 0 && b.right <= s[0] && b.bottom <= s[1] }
                 SystemClock.sleep(600)
@@ -454,11 +483,12 @@ class Atoms(private val context: Context, private val display: Int) {
         }
     }
 
-    /** A real touch, as from the user: not through Hands, whose touches the bar lets pass. */
+    /** Operate the bar itself, not through Hands, whose touches the bar lets pass. */
     private fun finger(label: String) {
         val spot = android.graphics.Rect()
+        var target: android.view.accessibility.AccessibilityNodeInfo? = null
         fun find(n: android.view.accessibility.AccessibilityNodeInfo): Boolean {
-            if (n.contentDescription?.toString() == label || n.text?.toString() == label) { n.getBoundsInScreen(spot); return !spot.isEmpty }
+            if (n.contentDescription?.toString() == label || n.text?.toString() == label) { target = n; n.getBoundsInScreen(spot); return !spot.isEmpty }
             return (0 until n.childCount).any { i -> n.getChild(i)?.let(::find) == true }
         }
         until("悬浮条上没有“$label”") {
@@ -467,7 +497,8 @@ class Atoms(private val context: Context, private val display: Int) {
         }
         val (x, y) = spot.exactCenterX() to spot.exactCenterY()
         val done = ShellLink.service.value?.let { it.press(it.ticket(), display, x, y, 60) }
-            ?: HandsService.service.value!!.gesture(display, 60, { true }, floatArrayOf(x, y, x, y))
+            ?: if (HandsService.service.value!!.controlsOnly) target!!.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+            else HandsService.service.value!!.gesture(display, 60, { true }, floatArrayOf(x, y, x, y))
         check(done) { "点不到“$label”" }
     }
 
@@ -807,16 +838,20 @@ class Atoms(private val context: Context, private val display: Int) {
 
     // ---------------------------------------------------------------- helpers
 
-    /** How colourful the outermost pixels of the left, right, top and bottom edges are, 0 to 1. The test pages are grey there. */
-    private fun sides(): List<Double> {
-        val s = Hands.capture(display, 4096)!!
-        val hsv = FloatArray(3)
-        fun mean(points: List<Pair<Int, Int>>) = points.map { (x, y) -> Color.colorToHSV(s.getPixel(x, y), hsv); hsv[1].toDouble() }.average()
-        val down = (s.height / 4 until s.height * 3 / 4 step 20).toList()
-        val across = (s.width / 4 until s.width * 3 / 4 step 20).toList()
-        return listOf(mean(down.map { 3 to it }), mean(down.map { s.width - 4 to it }), mean(across.map { it to 3 }), mean(across.map { it to s.height - 4 }))
+    private fun sides(before: Bitmap, after: Bitmap): List<Double> {
+        check(before.width == after.width && before.height == after.height)
+        fun changed(x: Int, y: Int): Boolean {
+            val old = before.getPixel(x, y)
+            val now = after.getPixel(x, y)
+            return maxOf(abs(Color.red(old) - Color.red(now)), abs(Color.green(old) - Color.green(now)), abs(Color.blue(old) - Color.blue(now))) > 24
+        }
+        val down = (before.height / 4 until before.height * 3 / 4 step 20).toList()
+        val across = (before.width / 4 until before.width * 3 / 4 step 20).toList()
+        return listOf(
+            down.count { changed(3, it) } / down.size.toDouble(), down.count { changed(before.width - 4, it) } / down.size.toDouble(),
+            across.count { changed(it, 3) } / across.size.toDouble(), across.count { changed(it, before.height - 4) } / across.size.toDouble(),
+        )
     }
-    private fun edges() = sides().take(2).average()
 
     private fun unlocked() {
         if (context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked) throw Skip("手机锁着时系统不让读剪贴板，解锁后再测")
@@ -846,7 +881,7 @@ class Atoms(private val context: Context, private val display: Int) {
 
     private fun page(name: String) {
         val shell = ShellLink.service.value
-        if (shell != null) shell.forceStop(PROBE)
+        if (shell != null && (display != Display.DEFAULT_DISPLAY || front() != PROBE)) shell.forceStop(PROBE)
         else if (state("alive") == "1") {
             tell("quit"); until("靶子没有退出") { state("alive") != "1" }; tell("reset")
         }
@@ -886,7 +921,14 @@ class Atoms(private val context: Context, private val display: Int) {
     /** Which of the twelve test colours is in the middle of the album or the video; -1 for none. */
     private fun seen() = sample(0.5, 0.55)
     private fun frame(): Int = node("视频画面").let { second(Hands.capture(display, 4096)!!, it.centerX, it.centerY) }
-    private fun sample(x: Double, y: Double) = Hands.capture(display, 4096)!!.let { second(it, (it.width * x).toInt(), (it.height * y).toInt()) }
+    private fun sample(x: Double, y: Double): Int {
+        val size = Hands.size(display)!!
+        val bounds = HandsService.service.value?.appBounds(display) ?: android.graphics.Rect(0, 0, size[0], size[1])
+        val shot = Hands.capture(display, 4096)!!
+        val sx = (bounds.left + bounds.width() * x) * shot.width / size[0]
+        val sy = (bounds.top + bounds.height() * y) * shot.height / size[1]
+        return second(shot, sx.toInt(), sy.toInt())
+    }
 
     private fun second(shot: Bitmap, x: Int, y: Int): Int {
         val hsv = FloatArray(3)

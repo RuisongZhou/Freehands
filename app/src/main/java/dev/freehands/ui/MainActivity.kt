@@ -65,14 +65,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    override fun onStart() {
-        super.onStart()
-        Caption.home(true)
-    }
-
-    override fun onStop() {
-        Caption.home(false)
-        super.onStop()
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        Caption.home(isTopResumedActivity)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,7 +98,7 @@ private fun Home() {
         }
         Text(status, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
         LiveCard(access != null, shell != null)
-        BasicCard(access != null, shell != null)
+        BasicCard(access, shell != null)
         EnhancedCard(shell != null)
         if (shell != null) GrantsCard()
         CheckCard(access != null, shell != null)
@@ -123,9 +118,15 @@ internal fun Section(title: String, note: String, content: @Composable () -> Uni
 }
 
 @Composable
-private fun BasicCard(on: Boolean, enhanced: Boolean) {
+private fun BasicCard(access: HandsService?, enhanced: Boolean) {
     val context = LocalContext.current
-    Section("基础权限", if (on) "无障碍服务已开启：可以读控件、点击、滑动、输入和截图。" else "开启无障碍服务，就能读控件、点击、滑动、输入和截图。") {
+    val on = access != null
+    val note = when {
+        access == null -> "开启无障碍服务，就能读控件、点击、滑动、输入和截图。"
+        !enhanced && access.controlsOnly -> "可读控件、点击、滚动、输入和截图。系统不支持无障碍手势，拖动、缩放等操作需要增强权限。"
+        else -> "无障碍服务已开启：可以读控件、点击、滑动、输入和截图。"
+    }
+    Section("基础权限", note) {
         if (!on) Button({
             val name = ComponentName(context, HandsService::class.java).flattenToString()
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).putExtra(":settings:fragment_args_key", name))
@@ -138,9 +139,13 @@ private fun BasicCard(on: Boolean, enhanced: Boolean) {
                 blocked = StatusService.channelBlocked(context)
                 onPauseOrDispose { }
             }
-            val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it }
-            if (!allowed) OutlinedButton({ notify.launch(android.Manifest.permission.POST_NOTIFICATIONS) }) {
-                Text("允许从通知栏停止操作")
+            var denied by remember { mutableStateOf(false) }
+            val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it; denied = !it }
+            if (!allowed) OutlinedButton({
+                if (denied) context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                else notify.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }) {
+                Text(if (denied) "打开应用通知设置" else "允许从通知栏停止操作")
             } else if (blocked) OutlinedButton({
                 context.startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)

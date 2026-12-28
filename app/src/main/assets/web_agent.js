@@ -150,6 +150,7 @@
       const all = [...document.querySelectorAll('video,audio')];
       const el = all.find((m) => !m.paused) || all.find(shown) || all[0];
       if (!el) return { error: '网页里没有视频或音频' };
+      if (el.error) return { error: '网页媒体加载失败：' + (['', '已中止', '网络错误', '解码失败', '不支持此媒体源'][el.error.code] || el.error.code) };
       if (target === 'PLAY') el.play().catch(() => {});
       if (target === 'PAUSE') el.pause();
       if (target === 'SEEK') el.currentTime = at;

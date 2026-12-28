@@ -2,6 +2,7 @@ package dev.freehands.access
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -13,6 +14,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
+import dev.freehands.action.Action
+import dev.freehands.action.Direction
 import dev.freehands.control.Hands
 import dev.freehands.live.Caption
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +27,11 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** The basic tier: everything here works with accessibility alone. */
 class HandsService : AccessibilityService() {
+    val controlsOnly by lazy {
+        packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_FAKETOUCH)
+    }
+
     override fun onServiceConnected() {
         mutable.value = this
     }
@@ -66,13 +74,21 @@ class HandsService : AccessibilityService() {
         return windowsOnAllDisplays[displayId].orEmpty().sortedByDescending { it.layer }
     }
 
-    /** Without Freehands' own bar: the user's words on it would match the very button they name. */
-    private fun roots(displayId: Int): List<AccessibilityNodeInfo> = shown(displayId).mapNotNull { it.root }
+    fun appBounds(displayId: Int): Rect? = windows(displayId).firstOrNull {
+        it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+    }?.let { Rect().apply { it.getBoundsInScreen(this) } }?.takeUnless { it.isEmpty }
 
     private fun shown(displayId: Int) = windows(displayId).filter { it.root?.contentDescription != Caption.NAME }
 
     /** A window whose root is described like this takes touches on the main screen. */
     fun sees(name: String) = windows(Display.DEFAULT_DISPLAY).any { it.root?.contentDescription == name }
+
+    private fun label(info: AccessibilityNodeInfo): String {
+        if (info.isPassword) return ""
+        val text = info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText }
+        val label = (text ?: info.contentDescription ?: info.hintText ?: "").toString()
+        return (if ('<' in label) label.replace(TAGS, "") else label).trim()
+    }
 
     fun nodes(displayId: Int): List<Node> {
         val out = ArrayList<Node>()
@@ -80,21 +96,19 @@ class HandsService : AccessibilityService() {
         fun walk(info: AccessibilityNodeInfo, depth: Int, typing: Boolean, web: Boolean, window: Int) {
             if (out.size >= MAX_NODES || depth > MAX_DEPTH || !info.isVisibleToUser) return
             info.getBoundsInScreen(rect)
-            val text = info.text?.takeIf { it.isNotBlank() && !info.isShowingHintText }
-            val label = if (info.isPassword) "" else
-                (text ?: info.contentDescription
-                    ?: info.hintText ?: "").toString().let { if ('<' in it) it.replace(TAGS, "") else it }
+            val label = label(info)
             val mine = out.size
             val kept = label.isNotBlank() || info.isClickable || info.isEditable || info.isCheckable || info.rangeInfo != null  // the switch of a row has no name of its own
             if (kept) {
                 @Suppress("DEPRECATION")  // the call that replaced isChecked is newer than Android 16
                 out += Node(
-                    label.trim(), info.className?.toString()?.substringAfterLast('.').orEmpty(),
+                    label, info.className?.toString()?.substringAfterLast('.').orEmpty(),
                     rect.left, rect.top, rect.right, rect.bottom,
                     info.isClickable, info.isEditable, info.isPassword, typing && info.isFocused, info.packageName?.toString().orEmpty(), web,
                     if (info.isCheckable) info.isChecked else null, info.isSelected, window, mine,
                     dead = !info.isEnabled, level = info.rangeInfo?.takeIf { "Seek" in (info.className ?: "") && it.max > it.min }?.let { ((it.current - it.min) * 100 / (it.max - it.min)).toInt() },
-                    filled = info.isEditable && text != null && !info.isPassword,
+                    filled = info.isEditable && !info.isPassword && !info.isShowingHintText && !info.text.isNullOrBlank(),
+                    windowId = info.windowId, viewId = info.viewIdResourceName,
                 )
             }
             val inPage = web || info.className?.endsWith("WebView") == true
@@ -120,10 +134,31 @@ class HandsService : AccessibilityService() {
      * Turns the largest list on the screen by a page, as the list itself does it: at once, and
      * without pressing anything. False at its end. Null when nothing here says that it scrolls up and down.
      */
-    fun turn(displayId: Int, down: Boolean): Boolean? = list(displayId, down)?.let { (list, act) -> act != null && list.performAction(act.id) }
+    fun turn(displayId: Int, down: Boolean, alive: () -> Boolean): Boolean? = list(displayId, down)?.let { (list, act) -> act != null && alive() && list.performAction(act.id) }
 
     /** Whether anything here says that it scrolls up and down. */
     fun scrolls(displayId: Int): Boolean = list(displayId, true) != null
+
+    fun scrollControl(displayId: Int, action: Action.Scroll, alive: () -> Boolean): Boolean {
+        val down = action.direction == Direction.DOWN
+        if (action.x == null && (down || action.direction == Direction.UP)) return turn(displayId, down, alive) == true
+        val direction = when (action.direction) {
+            Direction.LEFT -> AccessibilityAction.ACTION_SCROLL_LEFT
+            Direction.RIGHT -> AccessibilityAction.ACTION_SCROLL_RIGHT
+            Direction.UP -> AccessibilityAction.ACTION_SCROLL_UP
+            Direction.DOWN -> AccessibilityAction.ACTION_SCROLL_DOWN
+        }
+        val rect = Rect()
+        fun find(info: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (!info.isVisibleToUser) return null
+            info.getBoundsInScreen(rect)
+            if (action.x != null && action.y != null && !rect.contains(action.x, action.y)) return null
+            for (i in 0 until info.childCount) info.getChild(i)?.let { find(it) }?.let { return it }
+            return info.takeIf { direction in it.actionList }
+        }
+        val target = windows(displayId).firstOrNull { it.isFocused }?.root?.let(::find) ?: return false
+        return alive() && target.performAction(direction.id)
+    }
 
     /** Whether the page goes on below what shows. */
     fun goesOn(displayId: Int): Boolean = list(displayId, true)?.second != null
@@ -219,6 +254,7 @@ class HandsService : AccessibilityService() {
     private fun play(
         displayId: Int, durationMs: Int, alive: () -> Boolean, strokes: List<GestureDescription.StrokeDescription>,
     ): Boolean {
+        if (controlsOnly) return false
         val builder = GestureDescription.Builder().setDisplayId(displayId)
         strokes.forEach(builder::addStroke)
         val done = CountDownLatch(1)
@@ -249,19 +285,25 @@ class HandsService : AccessibilityService() {
     }
 
     /** Presses the element itself, so no window that slid over it can take the tap. */
-    fun click(displayId: Int, target: Node): Boolean {
+    fun click(displayId: Int, target: Node, long: Boolean = false, alive: () -> Boolean): Boolean {
         val rect = Rect()
         fun find(info: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             info.getBoundsInScreen(rect)
             if (rect.left == target.left && rect.top == target.top && rect.right == target.right &&
-                rect.bottom == target.bottom && info.className?.endsWith(target.role) == true
+                rect.bottom == target.bottom && info.className?.endsWith(target.role) == true &&
+                info.packageName?.toString() == target.packageName && info.isVisibleToUser &&
+                info.viewIdResourceName == target.viewId && label(info) == target.label &&
+                info.isClickable == target.clickable && info.isEditable == target.editable && info.isPassword == target.password
             ) return info
             for (i in 0 until info.childCount) info.getChild(i)?.let { child -> find(child)?.let { return it } }
             return null
         }
-        var node = roots(displayId).firstNotNullOfOrNull(::find)
-        while (node != null) {
-            if (node.isClickable) return node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        var node = shown(displayId).getOrNull(target.window)?.takeIf { it.id == target.windowId }?.root?.let(::find)
+        while (node != null && alive()) {
+            if (!node.isEnabled) return false
+            if (long && node.isLongClickable) return node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            if (!long && node.isClickable) return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!long && node.isEditable) return node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             node = node.parent
         }
         return false

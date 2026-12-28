@@ -99,13 +99,14 @@ object Web {
         val status = JSONObject().put("target", "STATUS")
         val now = wait(5000, alive) {
             ask(page, "media", status).takeIf {
-                when (a.command) {
+                it.has("error") || when (a.command) {
                     WebCommand.PLAY -> it.optBoolean("playing") && it.optDouble("position") > 0
                     WebCommand.PAUSE -> !it.optBoolean("playing")
                     else -> it.optInt("ready") >= 2 && it.optDouble("position") >= a.value - 0.5
                 }
             }
         } ?: return no("视频没有响应")
+        now.problem()?.let { return it }
         return yes("${if (now.optBoolean("playing")) "播放中" else "已暂停"} ${now.optDouble("position").toInt()}/${now.optDouble("duration").toInt()} 秒")
     }
 

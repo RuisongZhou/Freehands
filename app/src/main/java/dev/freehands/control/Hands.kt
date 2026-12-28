@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.net.Uri
@@ -314,6 +315,10 @@ object Hands {
         val size = size(display) ?: return Outcome(false, detail = "屏幕不存在或已关闭")
         if (action is Action.WaitFor) return waitFor(action, display, access)
         if (action is Action.ReadPage) return readPage(display, access)
+        if (shell == null && access?.service?.controlsOnly == true &&
+            (action is Action.Pinch || action is Action.DoubleTap || action is Action.Swipe || action is Action.Drag)) {
+            return Outcome(false, detail = "系统不支持无障碍手势，此操作需要增强权限")
+        }
         val touches = action is Action.Scroll || action is Action.Pinch || action is Action.Tap || action is Action.TapText || action is Action.LongPress || action is Action.Swipe ||
             action is Action.DoubleTap || action is Action.Drag || action is Action.TapElement || action is Action.Type && action.element != null
         // Only what the finger is meant for has to rest: a page with a ticker or a moving map never does.
@@ -360,15 +365,18 @@ object Hands {
                 ?: drag(display, action, shell, access)
             is Action.Tap -> outside(size, action.x to action.y)
                 ?: ask(nodes, action.x, action.y, confirmed)
-                ?: press(display, action.x, action.y, 60, shell, access)
+                ?: press(display, action.x, action.y, 60, shell, access, nodes)
             is Action.LongPress -> outside(size, action.x to action.y)
                 ?: ask(nodes, action.x, action.y, confirmed)
-                ?: press(display, action.x, action.y, action.ms, shell, access)
+                ?: press(display, action.x, action.y, action.ms, shell, access, nodes, long = true)
             is Action.Swipe -> outside(size, action.x1 to action.y1, action.x2 to action.y2)
                 ?: ask(nodes, action.x1, action.y1, confirmed)
                 ?: swipe(display, action, shell, access)
-            is Action.Scroll -> swipe(display, scroll(action, size, access?.service?.keyboardTop(display)), shell, access)
-            is Action.Pinch -> pinch(display, action.zoomIn, size, shell, access)
+            is Action.Scroll -> if (shell == null && access != null && access.service.controlsOnly) {
+                val moved = access.service.scrollControl(display, action, access.alive)
+                Outcome(moved, "无障碍滚动", if (moved) "" else "此处没有可向该方向滚动的控件")
+            } else swipe(display, scroll(action, bounds(display, size, access), access?.service?.keyboardTop(display)), shell, access)
+            is Action.Pinch -> pinch(display, action.zoomIn, bounds(display, size, access), shell, access)
             is Action.Type -> {
                 if (action.element == null) return type(display, action.text, nodes, shell, access)
                 val node = numbered(action.element, display, nodes) ?: return Outcome(false, detail = "没有 #${action.element}，或它已经变了，请重新读取")
@@ -416,11 +424,11 @@ object Hands {
     /** The next page of a list, once it is at rest. Null at the end. */
     private fun turn(display: Int, access: Hand, down: Boolean): List<Node>? {
         val before = nodes(display) ?: return null
-        when (access.service.turn(display, down)) {
+        when (access.service.turn(display, down, access.alive)) {
             true -> Unit
             false -> return null
             // It does not say so, but a finger may still move it.
-            null -> { val size = size(display) ?: return null; swipe(display, scroll(Action.Scroll(if (down) Direction.DOWN else Direction.UP), size, access.service.keyboardTop(display), far = true), null, access) }
+            null -> { val size = size(display) ?: return null; swipe(display, scroll(Action.Scroll(if (down) Direction.DOWN else Direction.UP), bounds(display, size, access), access.service.keyboardTop(display), far = true), null, access) }
         }
         if (!access.alive()) return null
         val until = SystemClock.uptimeMillis() + TURN_MS
@@ -534,8 +542,8 @@ object Hands {
         val at = if (over != null) node.centerX to node.centerY else Nodes.spot(nodes, node, size[0], size[1])
         val (x, y) = at ?: (node.centerX to node.centerY)
         ask(nodes, x, y, confirmed)?.let { return it }
-        if (at != null) return press(d, x, y, 60, shell, access)
-        if (!node.web && access != null && access.alive() && access.service.click(d, node)) return Outcome(true, "无障碍控件")
+        if (at != null) return press(d, x, y, 60, shell, access, nodes)
+        if (!node.web && access != null && access.service.click(d, node, alive = access.alive)) return Outcome(true, "无障碍控件")
         return Outcome(false, detail = "它被别的东西挡住了，点不到。先关掉挡住它的，或者滚动一下")
     }
 
@@ -640,8 +648,13 @@ object Hands {
         return Outcome(false, "应用功能", why, refused = refused)
     }
 
-    private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?): Outcome = clear(d, x.toFloat(), y.toFloat()) {
+    private fun press(d: Int, x: Int, y: Int, ms: Int, shell: Helper?, access: Hand?, nodes: List<Node>?, long: Boolean = false): Outcome = clear(d, x.toFloat(), y.toFloat()) {
         if (shell != null) return@clear Outcome(shell.service.press(shell.ticket, d, x.toFloat(), y.toFloat(), ms), "系统触控")
+        if (access != null && access.service.controlsOnly) {
+            val target = Nodes.touchTarget(nodes.orEmpty(), x, y)
+            val clicked = target != null && access.service.click(d, target, long, access.alive)
+            return@clear Outcome(clicked, "无障碍控件", if (clicked) "" else "此处没有可操作的控件，真实触控需要增强权限")
+        }
         val p = floatArrayOf(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat())
         Outcome(access!!.service.gesture(d, ms, access.alive, p), "无障碍手势")
     }
@@ -657,25 +670,30 @@ object Hands {
      * means Back or Home. With a point, through that point: a list or a row
      * inside the page scrolls instead of the page.
      */
-    private fun scroll(a: Action.Scroll, size: IntArray, keyboardTop: Int?, far: Boolean = false): Action.Swipe {
-        val w = size[0]
-        val h = minOf(size[1], keyboardTop?.takeIf { it > size[1] / 4 } ?: size[1])
-        val x = (a.x ?: (w / 2)).coerceIn(0, w - 1)
-        val y = (a.y ?: (h / 2)).coerceIn(0, h - 1)
-        val dy = minOf(if (far) h * 3 / 10 else h / 5, y - h / 20, h * 19 / 20 - y).coerceAtLeast(h / 20)
+    private fun scroll(a: Action.Scroll, bounds: Rect, keyboardTop: Int?, far: Boolean = false): Action.Swipe {
+        val w = bounds.width()
+        val bottom = minOf(bounds.bottom, keyboardTop?.takeIf { it > bounds.top + bounds.height() / 4 } ?: bounds.bottom)
+        val h = bottom - bounds.top
+        val x = (a.x ?: bounds.centerX()).coerceIn(bounds.left, bounds.right - 1)
+        val y = (a.y ?: (bounds.top + h / 2)).coerceIn(bounds.top, bottom - 1)
+        val dy = minOf(if (far) h * 3 / 10 else h / 5, y - bounds.top - h / 20, bottom - h / 20 - y).coerceAtLeast(h / 20)
         return when (a.direction) {
-            Direction.DOWN -> Action.Swipe(x, y + dy, x, y - dy, 400)
-            Direction.UP -> Action.Swipe(x, y - dy, x, y + dy, 400)
-            Direction.RIGHT -> Action.Swipe(w * 8 / 10, y, w * 2 / 10, y, 400)
-            Direction.LEFT -> Action.Swipe(w * 2 / 10, y, w * 8 / 10, y, 400)
+            Direction.DOWN -> Action.Swipe(x, minOf(y + dy, bottom - 1), x, maxOf(y - dy, bounds.top), 400)
+            Direction.UP -> Action.Swipe(x, maxOf(y - dy, bounds.top), x, minOf(y + dy, bottom - 1), 400)
+            Direction.RIGHT -> Action.Swipe(bounds.right - w / 5, y, bounds.left + w / 5, y, 400)
+            Direction.LEFT -> Action.Swipe(bounds.left + w / 5, y, bounds.right - w / 5, y, 400)
         }
     }
 
-    private fun pinch(d: Int, zoomIn: Boolean, size: IntArray, shell: Helper?, access: Hand?): Outcome {
-        val (x, y) = size[0] / 2f to size[1] / 2f
+    private fun bounds(display: Int, size: IntArray, access: Hand?) =
+        access?.service?.appBounds(display)?.takeIf { it.intersect(0, 0, size[0], size[1]) }
+            ?: Rect(0, 0, size[0], size[1])
+
+    private fun pinch(d: Int, zoomIn: Boolean, bounds: Rect, shell: Helper?, access: Hand?): Outcome {
+        val (x, y) = bounds.exactCenterX() to bounds.exactCenterY()
         // Apps ignore fingers closer than 27 mm (config_minScalingSpan), about this much of a phone.
-        val small = size[0] * 0.44f
-        val large = size[0] * 0.92f
+        val small = bounds.width() * 0.44f
+        val large = bounds.width() * 0.92f
         val (from, to) = if (zoomIn) small to large else large to small
         if (shell != null) return Outcome(shell.service.pinch(shell.ticket, d, x, y, from, to, 400), "系统触控")
         return Outcome(

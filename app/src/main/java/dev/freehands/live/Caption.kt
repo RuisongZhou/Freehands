@@ -276,12 +276,18 @@ object Caption {
         private fun arrange() {
             open.visibility = if (folded) GONE else VISIBLE
             chip.visibility = if (folded) VISIBLE else GONE
-            val screen = windows.currentWindowMetrics.bounds
+            val metrics = windows.currentWindowMetrics
+            val screen = metrics.bounds
             val first = top(windows) + context.dp(6)
             params.width = if (folded) context.dp(44) else width(context, windows)
             params.height = if (folded) context.dp(44) else context.dp(72)
             val centre = (screen.width() - params.width) / 2
-            params.x = if (folded) saved.getInt("x", screen.width()).coerceIn(context.dp(8), maxOf(context.dp(8), screen.width() - params.width - context.dp(8))) else centre
+            params.x = if (folded) {
+                val gestures = metrics.windowInsets.getInsets(WindowInsets.Type.systemGestures())
+                val left = maxOf(context.dp(8), gestures.left).coerceAtMost(centre)
+                val right = screen.width() - params.width - maxOf(context.dp(8), gestures.right)
+                saved.getInt("x", screen.width()).coerceIn(left, maxOf(left, right))
+            } else centre
             params.y = saved.getInt("y", first).coerceIn(first, maxOf(first, screen.height() - params.height - context.dp(24)))
             place = Rect(params.x, params.y, params.x + params.width, params.y + params.height)
         }

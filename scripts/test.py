@@ -114,14 +114,18 @@ class Device:
         stay = self.shell("settings get global stay_on_while_plugged_in")
         had = self.shell("pidof freehands_helper")
         # Stands in for the user's yes to the system's recording dialog, for the test only.
-        self.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP; appops set dev.freehands PROJECT_MEDIA allow")
+        self.shell("svc power stayon true; input keyevent KEYCODE_WAKEUP")
+        recording = "录屏" in groups
         try:
+            if recording:
+                self.shell("appops set dev.freehands PROJECT_MEDIA allow")
             if not background:
                 self.unlocked()
             self.prepare()
             return self.steps(groups, background)
         finally:
-            self.shell("appops set dev.freehands PROJECT_MEDIA default")
+            if recording:
+                self.shell("appops set dev.freehands PROJECT_MEDIA default")
             if self.basic and had:
                 self.helper()
             self.shell(f"settings put global stay_on_while_plugged_in {stay if stay.isdigit() else 0}")

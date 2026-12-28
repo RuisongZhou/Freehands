@@ -33,6 +33,8 @@ data class Node(
     val level: Int? = null,
     /** Of a field: the label is what stands in it, not what it is called. */
     val filled: Boolean = false,
+    val windowId: Int = -1,
+    val viewId: String? = null,
 ) {
     val centerX get() = (left + right) / 2
     val centerY get() = (top + bottom) / 2
@@ -44,6 +46,12 @@ data class Node(
 data class Gap(val left: Int, val top: Int, val right: Int, val bottom: Int, val percent: Int)
 
 object Nodes {
+    fun touchTarget(nodes: List<Node>, x: Int, y: Int): Node? {
+        val at = under(nodes, x, y)
+        val top = at.minOfOrNull { it.window } ?: return null
+        return at.filter { it.window == top && it.role != "Window" }.maxByOrNull { it.at }
+    }
+
     sealed interface Match {
         data class One(val node: Node) : Match
         data object None : Match

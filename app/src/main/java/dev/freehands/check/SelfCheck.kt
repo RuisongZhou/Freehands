@@ -76,7 +76,13 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
     private fun steps(display: Int, mode: Mode) {
         ShellLink.service.value?.forceStop(PROBE)
         // Answers only while the probe runs: HyperOS lets no app wake another. Not running is clean too.
-        runCatching { context.contentResolver.call(uri, "reset", null, null) }
+        runCatching {
+            if (state().getString("alive") == "1") {
+                context.contentResolver.call(uri, "quit", null, null)
+                until { state().getString("alive") != "1" }
+            }
+            context.contentResolver.call(uri, "reset", null, null)
+        }
         val opened = step("打开应用") {
             act("open \"$PROBE\"", display)?.let { return@step it }
             if (!until(8000) { state().getString("display") == "$display" && node("点我", display) != null }) {
@@ -125,9 +131,10 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
             SystemClock.sleep(300)
             if (count("pays") != 0f) "提示之前就按下了支付" else null
         }
-        step("双指放大") { act("zoom in", display) ?: if (until { count("scale") > 1.3f }) null else "缩放比例 ${state().getString("scale")}" }
+        val gestures = mode != Mode.BASIC || HandsService.service.value?.controlsOnly != true
+        if (gestures) step("双指放大") { act("zoom in", display) ?: if (until { count("scale") > 1.3f }) null else "缩放比例 ${state().getString("scale")}" }
         step("滚动") { act("scroll down", display) ?: if (until { count("scrollY") > 200f }) null else "滚动位置 ${state().getString("scrollY")}" }
-        step("手势开始前就停止") {
+        if (gestures) step("手势开始前就停止") {
             // Stop lands while the line is still reading the screen.
             val before = count("taps")
             val size = Hands.size(display) ?: return@step "读不到屏幕大小"
@@ -142,7 +149,12 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
             }
             if (worst > 1500) "最慢 $worst 毫秒才停下" else if (count("taps") != before) "停止后仍点到了按钮" else null
         }
-        step("中途停止") {
+        if (!gestures) step("中途停止等待") {
+            val stopper = Thread { SystemClock.sleep(300); Hands.stop("自检") }.apply { start() }
+            val outcome = Hands.run("wait 3000", display)
+            stopper.join()
+            if (!outcome.ok && outcome.detail == "已停止") null else "没有停住"
+        } else step("中途停止") {
             val size = Hands.size(display) ?: return@step "读不到屏幕大小"
             val downs = count("downs")
             val before = count("cancels")
@@ -184,8 +196,13 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
             act("tap \"受保护页面\"", display)?.let { return@step it }
             if (!until { state().getString("secure") == "1" }) return@step "靶子没有进入受保护状态"
             SystemClock.sleep(700)
+            val service = HandsService.service.value ?: return@step "无障碍服务已断开"
+            if (service.front(display) != PROBE) return@step "靶子已不在前台"
+            val bounds = service.appBounds(display) ?: return@step "没有找到靶子窗口"
+            val size = Hands.size(display) ?: return@step "读不到屏幕大小"
             val shot = Hands.capture(display) ?: return@step null
-            if (visible(shot)) "受保护的内容出现在截图里" else null
+            if (!bounds.intersect(0, 0, size[0], size[1])) return@step "靶子窗口不在屏幕内"
+            if (visible(shot, bounds, size)) "受保护的内容出现在截图里" else null
         }
         ShellLink.service.value?.forceStop(PROBE)
     }
@@ -199,10 +216,11 @@ class SelfCheck(private val context: Context, private val report: (Step) -> Unit
         return seen.size
     }
 
-    /** The middle of the picture, away from the bars: a protected window is black there. */
-    private fun visible(shot: Bitmap): Boolean {
-        for (y in shot.height / 4 until shot.height * 3 / 4 step 5) for (x in shot.width / 10 until shot.width * 9 / 10 step 5) {
-            val p = shot.getPixel(x, y)
+    private fun visible(shot: Bitmap, bounds: android.graphics.Rect, size: IntArray): Boolean {
+        val dx = bounds.width() / 10
+        val dy = bounds.height() / 4
+        for (y in bounds.top + dy until bounds.bottom - dy step 5) for (x in bounds.left + dx until bounds.right - dx step 5) {
+            val p = shot.getPixel(x * shot.width / size[0], y * shot.height / size[1])
             if ((p shr 16 and 255) + (p shr 8 and 255) + (p and 255) > 60) return true
         }
         return false
