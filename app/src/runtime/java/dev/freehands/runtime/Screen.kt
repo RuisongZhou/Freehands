@@ -41,7 +41,9 @@ internal class Screen(private val app: String, private val window: Int, private 
 
     fun validate(previous: Screen?, args: JsonObject) {
         if (previous == null || previous.token != args.string("snapshotId")) throw Refusal(ErrorCodes.INVALID_REQUEST, "请用最近一次读取且未使用的 snapshotId")
-        if (app != previous.app || window != previous.window || nodes != previous.nodes) interrupted()
+        if (focus != previous.focus) interrupted()
+        val action = args.string("action")
+        if (action != "open_app" && action != "home" && nodes != previous.nodes) interrupted()
     }
 
     fun act(owner: () -> Unit, service: HandsService, args: JsonObject, dispatch: () -> Boolean) {

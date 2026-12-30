@@ -47,15 +47,40 @@ class PhoneUseTest {
         assertNotNull(problem(""""action":"shell""""))
     }
 
-    @Test fun staleWindowOrNodeStopsTheSession() {
+    private fun Screen.request(action: String) = buildJsonObject {
+        put("snapshotId", describe().getValue("snapshotId"))
+        put("action", action)
+    }
+
+    @Test fun openAppAndHomeAllowUpdatesWithinTheSameWindow() {
         val previous = Screen("target", 2, listOf(button))
-        val args = buildJsonObject { put("snapshotId", previous.describe().getValue("snapshotId")) }
-        Screen("target", 2, listOf(button)).validate(previous, args)
-        listOf(Screen("other", 2, listOf(button)), Screen("target", 3, listOf(button)),
-            Screen("target", 2, listOf(button.copy(label = "Pay")))).forEach {
-            assertEquals("USER_INTERRUPTED", assertThrows(Refusal::class.java) { it.validate(previous, args) }.code)
+        val updated = Screen("target", 2, listOf(button.copy(label = "Read more")))
+        for (action in listOf("open_app", "home")) {
+            updated.validate(previous, previous.request(action))
         }
-        assertThrows(Refusal::class.java) { previous.validate(null, args) }
+    }
+
+    @Test fun otherActionsStillRequireUnchangedNodes() {
+        val previous = Screen("target", 2, listOf(button))
+        val changed = Screen("target", 2, listOf(button.copy(label = "Pay")))
+        for (action in listOf("tap", "type", "scroll_up", "scroll_down", "back")) {
+            val args = previous.request(action)
+            Screen("target", 2, listOf(button)).validate(previous, args)
+            assertEquals(action, "USER_INTERRUPTED", assertThrows(Refusal::class.java) { changed.validate(previous, args) }.code)
+        }
+    }
+
+    @Test fun everyActionRequiresTheSameWindowAndLatestUnusedSnapshot() {
+        val previous = Screen("target", 2, listOf(button))
+        val latest = Screen("target", 2, listOf(button))
+        for (action in listOf("open_app", "home", "tap", "type", "scroll_up", "scroll_down", "back")) {
+            val args = previous.request(action)
+            for (changed in listOf(Screen("other", 2, listOf(button)), Screen("target", 3, listOf(button)))) {
+                assertEquals(action, "USER_INTERRUPTED", assertThrows(Refusal::class.java) { changed.validate(previous, args) }.code)
+            }
+            assertEquals(action, "INVALID_REQUEST", assertThrows(Refusal::class.java) { latest.validate(latest, args) }.code)
+            assertEquals(action, "INVALID_REQUEST", assertThrows(Refusal::class.java) { latest.validate(null, args) }.code)
+        }
     }
 
     @Test fun noPasswordsOrOtherPackages() {
@@ -75,7 +100,7 @@ class PhoneUseTest {
         val data = previous.describe()
         assertEquals("", data.getValue("elements").jsonArray.first().jsonObject.string("label"))
         val changed = Screen("target", 2, listOf(field.copy(selection = 0 to 1)))
-        assertThrows(Refusal::class.java) { changed.validate(previous, data) }
+        assertThrows(Refusal::class.java) { changed.validate(previous, previous.request("type")) }
     }
 
     @Test fun foregroundTransitionIsBoundToTheRequestedApp() {
