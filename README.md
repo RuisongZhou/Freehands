@@ -6,7 +6,7 @@
 
 <p align="center">Android 13+ · Kotlin · <a href="LICENSE">MIT</a></p>
 
-Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视频和查网页。你可以打字或说话下指令，由 [Qwen 实时模型](https://help.aliyun.com/zh/model-studio/realtime)理解并操作；也可以直接写命令，或让已授权的智能体通过 [AgentRuntimeService](docs/runtime.md) 操作前台窗口。
+Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视频和查网页。你可以打字或说话下指令，由 [Qwen 实时模型](https://help.aliyun.com/zh/model-studio/realtime)理解并操作；也可以直接写命令，或让已授权的智能体通过 [Runtime](docs/runtime.md) 操作前台窗口。
 
 ## 目录
 
@@ -48,12 +48,12 @@ Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视�
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/RuisongZhou/Freehands/releases) 下载 APK。两个版本包名都是 `dev.freehands`，只装一个：
+普通版可从 [GitHub Releases](https://github.com/RuisongZhou/Freehands/releases) 下载。接入 Runtime 0.8.0 请[从源码构建](docs/runtime.md#从源码构建)，预发行版 0.1.0 RC 1 不适用。两个版本包名都是 `dev.freehands`，只装一个：
 
-| 用途 | 文件名末尾 | 系统要求 |
+| 用途 | 安装包 | 系统要求 |
 |---|---|---|
 | 在 Freehands 里说话、打字或写命令 | `-standard.apk` | Android 13 及以上 |
-| 还要让智能体通过 AgentRuntimeService 调用，例如在麒麟100上操作系统设置 | `-runtime.apk` | Android 14 及以上，平台与 Freehands 签名相同 |
+| 让智能体通过 Runtime 操作前台 | `app-runtime-debug.apk` | Android 14 及以上，平台与 Freehands 签名相同 |
 
 [0.1.0 RC 1](https://github.com/RuisongZhou/Freehands/releases/tag/v0.1.0-rc.1) 使用开发测试证书。签名不匹配时不能覆盖安装，请先核对安装包来源，不要直接卸载或清除数据。
 
@@ -70,9 +70,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 如果你只用普通版，跳到[开始使用](#开始使用)。接入 Runtime 不用开启无线调试，也不用在 Freehands 里填 API Key 或启动实时模式。
 
-1. 在同一台设备上安装 AgentRuntimeService、「Runtime 管理」和 Freehands **Runtime 版**。打开 Freehands，开启无障碍服务，建议允许通知以便随时停止。
-2. 在「Runtime 管理」确认 Freehands 服务可用。智能体已配对时，进入「智能体接入」→ 选择该智能体 →「修改服务」，保留已有勾选，另选 Freehands 并保存。首次连接见[配对与授权](docs/runtime.md#配对与授权)。
-3. 确认该智能体显示「已连接」，且「可用服务」包含 Freehands。在智能体的对话框里试一句：
+1. 在同一台设备上安装 Runtime 0.8.0、「Runtime 管理」和 Freehands **Runtime 版**。打开 Freehands，开启无障碍服务，建议允许通知以便随时停止。
+2. 在「Runtime 管理」确认 Freehands 的 `phone` 服务可用。切换到新包名的 Runtime 后需要重新配对并授权。在新版已配对时，进入「智能体接入」→ 选择该智能体 →「修改服务」，保留已有勾选，另选 Freehands 并保存。首次连接见[配对与授权](docs/runtime.md#配对与授权)。
+3. 确认该智能体显示「已连接」，且能看到 `phone__open`、`phone__read`、`phone__act`、`phone__close`。在智能体的对话框里试一句：
 
    > 只用 Freehands 打开系统设置，读屏确认后回到桌面，最后释放前台。不要修改设置，不要复述屏幕内容。
 
@@ -183,7 +183,7 @@ docs/      设计、命令和验证记录
 | [design.md](docs/design.md) | 设计：目标、取舍、安全模型、图标 |
 | [architecture.md](docs/architecture.md) | 代码结构和踩过的坑 |
 | [realtime.md](docs/realtime.md) | 实时画面、语音与操控 |
-| [runtime.md](docs/runtime.md) | AgentRuntimeService 安装、授权、MCP 调用与排错 |
+| [runtime.md](docs/runtime.md) | Runtime 安装、授权、MCP 调用与排错 |
 | [commands.md](docs/commands.md) | 全部命令 |
 | [verification.md](docs/verification.md) | 验证记录 |
 

@@ -128,6 +128,11 @@ class ProbeActivity : Activity() {
         onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { State.add("backs") }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        State.values["windowFocused"] = hasFocus.toString()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_UP) State.values["lastKey"] = event.keyCode.toString()
         return super.dispatchKeyEvent(event)

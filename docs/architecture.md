@@ -29,14 +29,14 @@ flowchart TD
 | `check/` | 自检 |
 | `probe/` | 靶子应用，记录自己真正收到了什么 |
 
-## AgentRuntimeService 接入
+## Runtime 接入
 
 上图是本地命令的处理路径。只有构建时指定 `agentRuntimeDir`，才会加入 `app/src/runtime/` 和平台 SDK。普通版不声明 `PhoneUseService`。调用方通过 Runtime 发现服务，不直接绑定 Freehands。配置和调用示例见[接入指南](runtime.md)。
 
-1. [服务声明](../app/src/runtime/assets/agent/service.json)列出四项能力和各自的请求格式。`phone.open` 向 Runtime 预留 `system.ui`，让其他调用方在读屏与操作的间隔也不能抢占前台。
+1. [服务声明](../app/src/runtime/assets/capability/service.json)列出 `phone` 服务的四项能力和各自的请求格式。`open` 向 Runtime 预留 `system.ui`，让其他调用方在读屏与操作的间隔也不能抢占前台。
 2. [PhoneUseService](../app/src/runtime/java/dev/freehands/runtime/PhoneUseService.kt) 核对平台签名、无障碍状态和调用方身份，用 `Hands.reserve` 与本地操作互斥。会话内的读屏和操作串行执行。
 3. [Screen](../app/src/runtime/java/dev/freehands/runtime/Screen.kt) 读取主屏焦点窗口，生成快照和控件编号。操作前重新比较应用、窗口和控件，再通过 `Hands.run` 执行受限的 `Action`。这条路径不经过实时模型或 shell 助手。
-4. `phone.close`、超时和用户停止都会释放前台占用并清除快照。用户不必等智能体响应才能接管设备。
+4. `close`、超时和用户停止都会释放前台占用并清除快照。用户不必等智能体响应才能接管设备。
 
 ## 助手进程
 
