@@ -8,7 +8,7 @@ import dev.freehands.action.Action
 import dev.freehands.action.Direction
 import dev.freehands.action.Key
 import dev.freehands.control.Hands
-import dev.moss.runtime.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.ErrorCodes
 import java.util.UUID
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -21,12 +21,12 @@ internal class Screen(private val app: String, private val window: Int, private 
     private val elements = Nodes.listed(nodes).filter { it.packageName == app && !it.password }.take(200)
 
     fun describe() = buildJsonObject {
-        put("package", app)
-        put("snapshot", token)
+        put("packageName", app)
+        put("snapshotId", token)
         put("elements", buildJsonArray {
             elements.forEachIndexed { index, node ->
                 add(buildJsonObject {
-                    put("element", index + 1)
+                    put("elementId", index + 1)
                     put("role", node.role.take(64))
                     put("label", if (node.editable && node.filled) "" else node.label.take(120))
                     if (node.filled) put("filled", true)
@@ -40,29 +40,29 @@ internal class Screen(private val app: String, private val window: Int, private 
     }
 
     fun validate(previous: Screen?, args: JsonObject) {
-        if (previous == null || previous.token != args.string("snapshot")) throw Refusal(ErrorCodes.INVALID_REQUEST, "请用最近一次读取的 snapshot")
+        if (previous == null || previous.token != args.string("snapshotId")) throw Refusal(ErrorCodes.INVALID_REQUEST, "请用最近一次读取且未使用的 snapshotId")
         if (app != previous.app || window != previous.window || nodes != previous.nodes) interrupted()
     }
 
     fun act(owner: () -> Unit, service: HandsService, args: JsonObject, dispatch: () -> Boolean) {
-        val index = if ("element" in args) args.string("element").toBigDecimal().intValueExact() else null
+        val index = if ("elementId" in args) args.string("elementId").toBigDecimal().intValueExact() else null
         val target = index?.let { elements.getOrNull(it - 1)?.takeUnless(Node::dead) }
-        val action = when (args.string("op")) {
-            "open" -> Action.Open(args.string("package"))
+        val action = when (args.string("action")) {
+            "open_app" -> Action.Open(args.string("packageName"))
             "tap" -> Action.TapElement(requireNotNull(index))
             "type" -> Action.Type(args.string("text"), index)
-            "up" -> Action.Scroll(Direction.UP)
-            "down" -> Action.Scroll(Direction.DOWN)
+            "scroll_up" -> Action.Scroll(Direction.UP)
+            "scroll_down" -> Action.Scroll(Direction.DOWN)
             "home" -> Action.Press(Key.HOME)
             "back" -> Action.Press(Key.BACK)
-            else -> throw Refusal(ErrorCodes.INVALID_REQUEST, "不支持该操作")
+            else -> throw Refusal(ErrorCodes.INVALID_REQUEST, "不支持该 action")
         }
         val result = Hands.run(owner, action, target, nodes) {
             if (focus(service) != focus) interrupted()
             dispatch()
         }
         if (result.ask != null) throw Refusal(ErrorCodes.PERMISSION_DENIED, "敏感操作请由用户在设备上完成")
-        if (result.refused) throw Refusal(ErrorCodes.INVALID_REQUEST, "请检查应用包名、控件编号或输入焦点")
+        if (result.refused) throw Refusal(ErrorCodes.INVALID_REQUEST, "请检查 packageName、elementId 或输入焦点")
         if (!result.ok) throw Refusal("ACTION_FAILED", "系统未接受操作，请重新读取界面")
     }
 
@@ -70,8 +70,8 @@ internal class Screen(private val app: String, private val window: Int, private 
         fun allows(now: Focus) = app == now.app && (window == null || window == now.window)
     }
 
-    fun after(args: JsonObject) = when (args.string("op")) {
-        "open" -> Focus(args.string("package"))
+    fun after(args: JsonObject) = when (args.string("action")) {
+        "open_app" -> Focus(args.string("packageName"))
         "tap", "back" -> Focus(app)
         else -> Focus(app, window)
     }

@@ -13,15 +13,15 @@ import dev.freehands.access.HandsService
 import dev.freehands.control.Hands
 import dev.freehands.live.LiveSession
 import dev.freehands.live.LiveState
-import dev.moss.runtime.contract.ContractNames
-import dev.moss.runtime.contract.ErrorCodes
-import dev.moss.runtime.contract.Execution
-import dev.moss.runtime.contract.HealthStatus
-import dev.moss.runtime.contract.HoldState
-import dev.moss.runtime.service.AgentCall
-import dev.moss.runtime.service.AgentService
-import dev.moss.runtime.service.HoldLease
-import dev.moss.runtime.spi.SessionRef
+import com.kylinos.ai.capability.contract.ContractNames
+import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.Execution
+import com.kylinos.ai.capability.contract.HealthStatus
+import com.kylinos.ai.capability.contract.HoldState
+import com.kylinos.ai.capability.service.CapabilityCall
+import com.kylinos.ai.capability.service.CapabilityService
+import com.kylinos.ai.capability.service.HoldLease
+import com.kylinos.ai.capability.spi.SessionRef
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlinx.coroutines.CoroutineStart
@@ -40,7 +40,7 @@ internal class Refusal(val code: String, message: String) : Exception(message)
 
 internal fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.content
 
-class PhoneUseService : AgentService() {
+class PhoneUseService : CapabilityService() {
     private companion object {
         const val TTL = 90_000L
         val current = AtomicReference<Session?>()
@@ -51,7 +51,7 @@ class PhoneUseService : AgentService() {
         val step = ReentrantLock()
         lateinit var expected: Screen.Focus
         @Volatile var stopped = false
-        var snapshot: Screen? = null
+        var lastScreen: Screen? = null
         val stop: () -> Unit = {
             stopped = true
             App.scope.launch(Dispatchers.IO) { close() }
@@ -82,7 +82,7 @@ class PhoneUseService : AgentService() {
                 if (current.get() !== this) return
                 watcher.cancel()
                 runCatching { access.applicationContext.unregisterReceiver(screenOff) }
-                snapshot = null
+                lastScreen = null
                 Hands.release(stop)
                 current.compareAndSet(this, null)
             }
@@ -95,7 +95,7 @@ class PhoneUseService : AgentService() {
         else -> HealthStatus.READY
     }
 
-    private fun checkCall(call: AgentCall) {
+    private fun checkCall(call: CapabilityCall) {
         if (call.isCancelled) throw Refusal(ErrorCodes.CANCELLED, "已取消")
         if (System.currentTimeMillis() >= call.deadline.toEpochMilli()) throw Refusal(ErrorCodes.DEADLINE_EXCEEDED, "调用已超时")
     }
@@ -107,18 +107,18 @@ class PhoneUseService : AgentService() {
         ) throw Refusal("USER_INTERRUPTED", "前台已不可用，请重新开始会话")
     }
 
-    override fun onInvoke(call: AgentCall) {
+    override fun onInvoke(call: CapabilityCall) {
         val generation = Hands.generation
         var active: Session? = null
         var dispatched = false
         try {
             checkCall(call)
             val args = call.payload.jsonObject
-            if (call.capability.id == "phone.open") return open(call, generation)
+            if (call.capability.id == "open") return open(call, generation)
             val session = current.get()?.takeIf {
-                it.lease.holdId == args.string("id") && it.lease.callerId == call.callerId && it.lease.sessionId == call.sessionId
-            } ?: throw Refusal(ErrorCodes.PERMISSION_DENIED, "没有此调用方的前台会话")
-            if (call.capability.id == "phone.close") {
+                it.lease.holdId == args.string("controlId") && it.lease.callerId == call.callerId && it.lease.sessionId == call.sessionId
+            } ?: throw Refusal(ErrorCodes.PERMISSION_DENIED, "请检查 controlId、调用方和 sessionId 是否与开启时一致")
+            if (call.capability.id == "close") {
                 session.close()
                 call.complete(buildJsonObject { put("closed", true) })
                 return
@@ -134,13 +134,13 @@ class PhoneUseService : AgentService() {
                         check()
                         val screen = Screen.read(session.access, session.expected)
                         check()
-                        if (call.capability.id == "phone.read") {
+                        if (call.capability.id == "read") {
                             session.expected = screen.focus
-                            session.snapshot = screen
+                            session.lastScreen = screen
                             screen.describe()
                         } else {
-                            screen.validate(session.snapshot, args)
-                            session.snapshot = null
+                            screen.validate(session.lastScreen, args)
+                            session.lastScreen = null
                             screen.act(session.stop, session.access, args) {
                                 check()
                                 dispatched = true
@@ -163,11 +163,11 @@ class PhoneUseService : AgentService() {
         }
     }
 
-    private fun open(call: AgentCall, generation: Int) {
+    private fun open(call: CapabilityCall, generation: Int) {
         val lease = call.lease ?: throw Refusal(ErrorCodes.PERMISSION_DENIED, "缺少前台占用")
         if (lease.sessionId.startsWith(ContractNames.INTERNAL_SESSION_PREFIX)) throw Refusal(ErrorCodes.INVALID_REQUEST, "请指定 sessionId")
         val manager = packageManager
-        if (manager.getPermissionInfo(ContractNames.PERMISSION_BIND_AGENT_SERVICE, 0).packageName != ContractNames.RUNTIME_PACKAGE ||
+        if (manager.getPermissionInfo(ContractNames.PERMISSION_BIND_CAPABILITY_SERVICE, 0).packageName != ContractNames.RUNTIME_PACKAGE ||
             manager.checkSignatures(packageName, ContractNames.RUNTIME_PACKAGE) != PackageManager.SIGNATURE_MATCH
         ) throw Refusal(ErrorCodes.PERMISSION_DENIED, "需要同签名的 Runtime")
         val access = HandsService.service.value ?: throw Refusal(ErrorCodes.PERMISSION_DENIED, "请先开启 Freehands 无障碍服务")
@@ -186,12 +186,12 @@ class PhoneUseService : AgentService() {
             }
             val ref = SessionRef().also {
                 it.id = lease.holdId
-                it.closeCapability = "phone.close"
+                it.closeCapability = "close"
                 it.expiresAtEpochMillis = System.currentTimeMillis() + session.expires - SystemClock.elapsedRealtime()
             }
             checkCall(call)
             checkScreen(session)
-            call.complete(buildJsonObject { put("id", ref.id) }, session = ref, hold = HoldState.RESERVED)
+            call.complete(buildJsonObject { put("controlId", ref.id) }, session = ref, hold = HoldState.RESERVED)
         } catch (problem: Exception) {
             session.close()
             throw problem

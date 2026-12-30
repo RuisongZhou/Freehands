@@ -10,5 +10,5 @@ android {
 }
 
 dependencies {
-    implementation("agent-runtime-service:client-sdk")
+    implementation("com.kylinos.ai.capability:client-sdk")
 }

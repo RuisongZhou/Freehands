@@ -5,10 +5,10 @@ import android.app.Instrumentation
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
-import dev.moss.runtime.client.AgentRuntimeClient
-import dev.moss.runtime.client.CallContext
-import dev.moss.runtime.contract.CallStatus
-import dev.moss.runtime.contract.RuntimeResponse
+import com.kylinos.ai.capability.client.RuntimeClient
+import com.kylinos.ai.capability.client.CallContext
+import com.kylinos.ai.capability.contract.CallStatus
+import com.kylinos.ai.capability.contract.RuntimeResponse
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -19,11 +19,11 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 class Check : Instrumentation() {
-    private lateinit var client: AgentRuntimeClient
+    private lateinit var client: RuntimeClient
     private val owner = CallContext(sessionId = "freehands-check")
     private val other = CallContext(sessionId = "freehands-other")
-    private val service = "dev.freehands"
-    private var id = ""
+    private val service = "phone"
+    private var controlId = ""
     private var holder = owner
     private var mode = ""
     private var stage = "connect"
@@ -37,12 +37,12 @@ class Check : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         val success = runCatching {
-            AgentRuntimeClient(targetContext, "freehands-check").use {
+            RuntimeClient(targetContext, "freehands-check").use {
                 client = it
                 client.whenConnected().get(8, SECONDS)
                 test("discover") {
                     for (name in listOf("open", "read", "act", "close")) {
-                        check(client.describe(service, "phone.$name").get(10, SECONDS) != null)
+                        check(client.describe(service, name).get(10, SECONDS) != null)
                     }
                 }
                 try {
@@ -52,7 +52,7 @@ class Check : Instrumentation() {
                         else -> exercise()
                     }
                 } finally {
-                    if (id.isNotEmpty()) result.putBoolean("cleanup", runCatching { call("close", holder).status == CallStatus.OK }.getOrDefault(false))
+                    if (controlId.isNotEmpty()) result.putBoolean("cleanup", runCatching { call("close", holder).status == CallStatus.OK }.getOrDefault(false))
                 }
             }
         }.onFailure { result.putString("failure", "$stage: "+it.javaClass.simpleName) }.isSuccess
@@ -66,12 +66,12 @@ class Check : Instrumentation() {
         passed.add(name)
     }
 
-    private fun call(op: String, who: CallContext = owner, extra: JsonObjectBuilder.() -> Unit = {}): RuntimeResponse {
+    private fun call(capability: String, who: CallContext = owner, extra: JsonObjectBuilder.() -> Unit = {}): RuntimeResponse {
         val args = buildJsonObject {
-            if (op != "open") put("id", id)
+            if (capability != "open") put("controlId", controlId)
             extra()
         }
-        return client.call(service, "phone.$op", "1.0", args, who).result.get(12, SECONDS)
+        return client.call(service, capability, "2.0", args, who).result.get(12, SECONDS)
     }
 
     private fun RuntimeResponse.ok(): JsonObject {
@@ -84,45 +84,53 @@ class Check : Instrumentation() {
 
     private fun state(key: String) = targetContext.contentResolver.call(Uri.parse("content://dev.freehands.probe"), "state", null, null)?.getString(key)
     private fun count(key: String) = state(key)?.toIntOrNull() ?: 0
+    private fun awaitProbeFocus(focused: Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 8_000
+        while (state("windowFocused") != focused.toString()) {
+            check(SystemClock.elapsedRealtime() < deadline)
+            SystemClock.sleep(100)
+        }
+    }
+
     private fun read() = call("read").ok()
     private fun JsonObject.value(key: String) = getValue(key).jsonPrimitive.content
     private fun JsonObject.find(label: String): Int {
-        check(value("package") == "dev.freehands.probe")
-        return getValue("elements").jsonArray.first { it.jsonObject.value("label") == label }.jsonObject.value("element").toInt()
+        check(value("packageName") == "dev.freehands.probe")
+        return getValue("elements").jsonArray.first { it.jsonObject.value("label") == label }.jsonObject.value("elementId").toInt()
     }
 
-    private fun act(page: JsonObject, op: String, element: Int? = null, text: String? = null) = call("act") {
-        put("snapshot", page.value("snapshot"))
-        put("op", op)
-        if (element != null) put("element", element)
+    private fun act(page: JsonObject, action: String, elementId: Int? = null, text: String? = null) = call("act") {
+        put("snapshotId", page.value("snapshotId"))
+        put("action", action)
+        if (elementId != null) put("elementId", elementId)
         if (text != null) put("text", text)
-        if (op == "open") put("package", "dev.freehands.probe")
+        if (action == "open_app") put("packageName", "dev.freehands.probe")
     }
 
     private fun settings() {
-        test("open") { id = call("open").ok().value("id") }
+        test("open") { controlId = call("open").ok().value("controlId") }
         test("settings") {
             val page = read()
             call("act") {
-                put("snapshot", page.value("snapshot"))
-                put("op", "open")
-                put("package", "com.android.settings")
+                put("snapshotId", page.value("snapshotId"))
+                put("action", "open_app")
+                put("packageName", "com.android.settings")
             }.ok()
             SystemClock.sleep(1600)
             val settings = read()
-            check(settings.value("package") == "com.android.settings")
+            check(settings.value("packageName") == "com.android.settings")
             check(settings.getValue("elements").jsonArray.isNotEmpty())
         }
-        test("release") { call("close").ok(); id = "" }
+        test("release") { call("close").ok(); controlId = "" }
     }
 
     private fun interrupted() {
-        test("open") { id = call("open").ok().value("id") }
+        test("open") { controlId = call("open").ok().value("controlId") }
         test(mode) {
             sendStatus(1, Bundle().apply { putString("status", "reserved") })
             SystemClock.sleep(if (mode == "expiry") 92_000 else 12_000)
             check(call("read").error?.code == "PERMISSION_DENIED")
-            id = ""
+            controlId = ""
         }
         reacquire()
     }
@@ -131,24 +139,26 @@ class Check : Instrumentation() {
         targetContext.contentResolver.call(Uri.parse("content://dev.freehands.probe"), "quit", null, null)
         SystemClock.sleep(500)
         targetContext.contentResolver.call(Uri.parse("content://dev.freehands.probe"), "reset", null, null)
-        test("open") { id = call("open").ok().value("id") }
+        test("open") { controlId = call("open").ok().value("controlId") }
         test("exclusive") { check(call("open", other).error?.code == "RESOURCE_BUSY") }
         test("owner") { check(call("close", other).error?.code == "PERMISSION_DENIED") }
         test("launch") {
-            act(read(), "open").ok()
-            SystemClock.sleep(1100)
-            check(read().value("package") == "dev.freehands.probe")
+            act(read(), "open_app").ok()
+            awaitProbeFocus(true)
+            check(read().value("packageName") == "dev.freehands.probe")
         }
         test("tap") {
+            val old = read()
             val page = read()
             val before = count("taps")
+            check(act(old, "tap", old.find("点我")).error?.code == "INVALID_REQUEST")
             val args = buildJsonObject {
-                put("id", id)
-                put("snapshot", page.value("snapshot"))
-                put("op", "tap")
-                put("element", page.find("点我"))
+                put("controlId", controlId)
+                put("snapshotId", page.value("snapshotId"))
+                put("action", "tap")
+                put("elementId", page.find("点我"))
             }
-            val results = List(2) { client.call(service, "phone.act", "1.0", args, owner) }.map { it.result.get(10, SECONDS) }
+            val results = List(2) { client.call(service, "act", "2.0", args, owner) }.map { it.result.get(10, SECONDS) }
             check(results.count { it.status == CallStatus.OK } == 1)
             SystemClock.sleep(300)
             check(count("taps") == before + 1)
@@ -172,42 +182,50 @@ class Check : Instrumentation() {
         }
         test("scroll") {
             val page = read()
-            check(page.value("package") == "dev.freehands.probe")
+            check(page.value("packageName") == "dev.freehands.probe")
             val before = count("scrollY")
-            act(page, "down").ok()
+            act(page, "scroll_down").ok()
             SystemClock.sleep(600)
-            check(count("scrollY") > before)
+            val scrolled = count("scrollY")
+            check(scrolled > before)
+            act(read(), "scroll_up").ok()
+            SystemClock.sleep(600)
+            check(count("scrollY") < scrolled)
         }
         test("stale") {
             val page = read()
             targetContext.contentResolver.call(Uri.parse("content://dev.freehands.probe"), "rows", null, null)
             SystemClock.sleep(400)
-            check(act(page, "down").error?.code == "USER_INTERRUPTED")
-            id = ""
+            check(act(page, "scroll_down").error?.code == "USER_INTERRUPTED")
+            controlId = ""
         }
         test("back") {
-            id = call("open").ok().value("id")
+            controlId = call("open").ok().value("controlId")
             val before = count("backs")
             act(read(), "back").ok()
             SystemClock.sleep(400)
             check(count("backs") == before + 1)
         }
-        test("home") { act(read(), "home").ok(); SystemClock.sleep(450) }
+        test("home") {
+            act(read(), "home").ok()
+            awaitProbeFocus(false)
+            SystemClock.sleep(1000)
+        }
         test("scope") {
             check(call("read").error?.code == "USER_INTERRUPTED")
-            id = ""
+            controlId = ""
         }
-        test("reopen") { id = call("open").ok().value("id") }
-        test("release") { call("close").ok(); id = "" }
+        test("reopen") { controlId = call("open").ok().value("controlId") }
+        test("release") { call("close").ok(); controlId = "" }
         reacquire()
     }
 
     private fun reacquire() {
         test("reacquire") {
             holder = other
-            id = call("open", other).ok().value("id")
+            controlId = call("open", other).ok().value("controlId")
             call("close", other).ok()
-            id = ""
+            controlId = ""
         }
     }
 }

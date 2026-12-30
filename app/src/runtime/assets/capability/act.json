@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "required": ["controlId", "snapshotId", "action"],
+  "properties": {
+    "controlId": {"type": "string", "minLength": 1, "maxLength": 128},
+    "snapshotId": {"type": "string", "minLength": 1, "maxLength": 64},
+    "action": {"type": "string", "enum": ["open_app", "tap", "type", "scroll_up", "scroll_down", "back", "home"]},
+    "packageName": {"type": "string", "minLength": 1, "maxLength": 255},
+    "elementId": {"type": "integer", "minimum": 1, "maximum": 200},
+    "text": {"type": "string", "minLength": 1, "maxLength": 2000}
+  },
+  "oneOf": [
+    {"properties": {"action": {"const": "open_app"}}, "required": ["packageName"]},
+    {"properties": {"action": {"const": "tap"}}, "required": ["elementId"]},
+    {"properties": {"action": {"const": "type"}}, "required": ["elementId", "text"]},
+    {"properties": {"action": {"enum": ["scroll_up", "scroll_down", "back", "home"]}}}
+  ],
+  "additionalProperties": false
+}
