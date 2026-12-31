@@ -1,5 +1,15 @@
 # 验证记录
 
+## Runtime 1.0.0-alpha.2（2026-12-31）
+
+使用 Runtime 主分支提交 `0a8fbe4` 和[接入指南](runtime.md)中的源码构建方式。去掉描述符里 1.0 不再使用的 `spiVersion` 后，Runtime 版调试单测 57 项通过，Freehands、测试客户端和靶子的调试包构建成功。以下均在 Android 16 arm64 模拟器上使用调试包测试，未在真机上测试，也未测试 release 构建。
+
+- 从设备取出的 Runtime 与 Freehands 证书一致，`phone` 自动启用，四项能力都能发现。
+- 独立客户端的标准检查 16 项全部通过，打开系统设置和 90 秒到期检查通过。
+- 按接入指南用 `runtime-cli` 开启会话、读屏、打开系统设置、再读屏并关闭，五步均成功。关闭后用旧 `controlId` 读屏被拒绝。
+- 把改动前的 Freehands 用 Runtime 0.8.0 源码构建，装到同一个 Runtime 上，`phone` 被停用，原因为 `SERVICE_OUTDATED`。
+- 未测试「Runtime 管理」界面、`runtime-mcp` 配对和用户中途停止。
+
 ## 动态页面上的前台操作（2026-12-30）
 
 - 固定前台应用和窗口，只改变按钮文字，旧代码在打开应用前返回 `USER_INTERRUPTED`。修复后，打开应用和回桌面通过，点击、输入、双向滚动和返回仍被拒绝。七种操作都拒绝应用或窗口切换、过期快照和已使用的快照。普通版和 Runtime 版的 debug、release 构建通过，调试单测分别通过 49 项和 57 项。

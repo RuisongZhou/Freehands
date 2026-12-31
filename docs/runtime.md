@@ -6,10 +6,10 @@
 
 ## 安装
 
-1. 在 Android 14 及以上的设备上部署 [Runtime 和「Runtime 管理」](https://github.com/RuisongZhou/agent-runtime-service)。使用 0.8.0，并启动 `com.kylinos.ai.capability/.android.RuntimeService`。
-2. [从源码构建](#从源码构建)并安装 Freehands Runtime 版。0.1.0 RC 1 使用旧接口，不能接入新版。普通版和 Runtime 版的包名都是 `dev.freehands`，覆盖安装会替换原版。
+1. 在 Android 14 及以上的设备上部署 [Runtime 和「Runtime 管理」](https://github.com/RuisongZhou/agent-runtime-service)。使用 1.0，并启动 `com.kylinos.ai.capability/.android.RuntimeService`。
+2. [从源码构建](#从源码构建)并安装 Freehands Runtime 版。用 Runtime 0.8.0 或更早的源码构建的 Freehands 不能接入 1.0，「Runtime 管理」会显示“应用需要更新”，请用 1.0 的源码重新构建。预发行版 0.1.0 RC 1 也不能接入。普通版和 Runtime 版的包名都是 `dev.freehands`，覆盖安装会替换原版。
 3. 打开 Freehands，开启无障碍服务，保留设备上原有的无障碍服务。建议允许通知，方便切到别的应用后停止操作。
-4. 在「Runtime 管理」确认 Freehands 提供的 `phone` 已启用。Runtime 要求短服务名使用可信签名，**Freehands 还要求 Runtime 与自身同签名**。仅加入平台信任名单不能替代同签名。
+4. 在「Runtime 管理」确认 Freehands 提供的 `phone` 已启用。Runtime 要求短服务名使用可信签名，**Freehands 还要求 Runtime 与自身同签名**。仅加入平台信任名单不能替代同签名，核对方法见[核对签名证书](#核对签名证书)。
 
 ## 配对与授权
 
@@ -68,6 +68,30 @@
 
 从读屏到执行操作，前台应用和焦点窗口都不能变。打开应用（`open_app`）和回桌面（`home`）不依赖当前控件，窗口内的文字更新不影响这两项操作。点击、输入、滚动和返回仍要求控件与快照一致，否则会话结束。
 
+### 用命令行试一遍
+
+不接智能体也能在模拟器上走完一次会话。先按 Runtime 的[快速上手](https://github.com/RuisongZhou/agent-runtime-service#快速上手)启动 `host-gateway`，编译 `runtime-cli` 并设置 `RUNTIME_ENDPOINT`，模拟器须支持 `adb root`。这样连接不需要配对，可以直接使用已启用的 `phone`。
+
+保持屏幕亮起并解锁，然后依次执行。`S`、`V1` 的含义与上表相同，替换为前面步骤返回的实际值。整个过程要在 90 秒内完成，每条命令都用同一个 `--session`：
+
+```sh
+# 1. 开启会话，result.data.controlId 即 S
+runtime-cli call phone open 2.0 '{}' --session demo
+
+# 2. 读屏，result.data.snapshotId 即 V1
+runtime-cli call phone read 2.0 '{"controlId":"S"}' --session demo
+
+# 3. 打开系统设置
+runtime-cli call phone act 2.0 \
+  '{"controlId":"S","snapshotId":"V1","action":"open_app","packageName":"com.android.settings"}' --session demo
+
+# 4. 等页面稳定后再读屏，确认 packageName 已变为 com.android.settings
+runtime-cli call phone read 2.0 '{"controlId":"S"}' --session demo
+
+# 5. 关闭会话
+runtime-cli call phone close 2.0 '{"controlId":"S"}' --session demo
+```
+
 ## 停止和隐私
 
 - 光圈表示正在占用。应用内停止、通知停止和连按三次音量下键都能收回前台。会话最长 90 秒，读屏不续期。息屏、无障碍断开或进入实时模式也会结束会话。
@@ -87,15 +111,37 @@
 
 ## 从源码构建
 
-构建需要 JDK 17 以上、Android SDK 36 和 37.2，以及本地的 Runtime 0.8.0 源码（`agent-runtime-service` 仓库）。把下面路径换成实际的 SDK 仓库目录，先把 `SERIAL` 设为目标测试设备的 ADB 序列号：
+构建需要 JDK 17 以上、Android SDK 36 和 37.2，以及本地的 Runtime 1.0 源码（`agent-runtime-service` 仓库的 `main` 分支）。1.0 目前是预发布版，接口还可能变化，更新 Runtime 后请用同一份源码重新构建 Freehands。
+
+把下面路径换成实际的 SDK 仓库目录：
 
 ```sh
 ./gradlew -PagentRuntimeDir=../agent-runtime-service \
   :app:testRuntimeDebugUnitTest :app:assembleRuntimeDebug
+```
+
+上面构建的是调试包。普通构建及 `scripts/test.py` 默认安装的是不包含此服务的版本。
+
+### 核对签名证书
+
+安装前确认 Freehands 与设备上的 Runtime 使用同一张证书。先把 `SERIAL` 设为目标测试设备的 ADB 序列号，再取出设备上的 Runtime，比较两边的 SHA-256 摘要：
+
+```sh
+apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"    # 换成已安装的 build-tools 版本
+mkdir -p out
+adb -s "$SERIAL" pull "$(adb -s "$SERIAL" shell pm path com.kylinos.ai.capability | head -1 | cut -d: -f2)" out/runtime.apk
+
+"$apksigner" verify --print-certs out/runtime.apk
+"$apksigner" verify --print-certs app/build/outputs/apk/runtime/debug/app-runtime-debug.apk
+```
+
+两边的 `certificate SHA-256 digest` 相同才能继续，不同时换用同一张证书重新构建。确认后安装：
+
+```sh
 adb -s "$SERIAL" install -r app/build/outputs/apk/runtime/debug/app-runtime-debug.apk
 ```
 
-上面构建的是调试包；自建时请核对平台和应用的签名证书。普通构建及 `scripts/test.py` 默认安装的是不包含此服务的版本。
+如果安装时提示签名不匹配，说明设备上原有的 Freehands 用的是另一张证书。先核对来源并备份，不要直接卸载或清除数据。
 
 ## 复测
 

@@ -22,7 +22,6 @@ class PhoneUseTest {
         assertTrue(descriptor.isolated.isEmpty())
         assertEquals("phone", descriptor.serviceId)
         assertEquals("2.0.0", descriptor.serviceVersion)
-        assertEquals("2.0", descriptor.spiVersion.toString())
         assertEquals(setOf("open", "read", "act", "close"), descriptor.capabilities.map { it.id }.toSet())
         descriptor.capabilities.forEach {
             assertEquals("2.0", it.version.toString())
