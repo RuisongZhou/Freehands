@@ -2,7 +2,6 @@
   "descriptorVersion": "1.0",
   "serviceId": "phone",
   "serviceVersion": "2.0.0",
-  "spiVersion": "2.0",
   "name": "Freehands",
   "description": "在本机独占前台操作界面。依次调用 open、read、act、close。",
   "capabilities": [
