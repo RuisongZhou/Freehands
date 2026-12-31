@@ -48,7 +48,7 @@ Freehands 看着手机屏幕，替你点击、滑动、输入、看图、放视�
 
 ## 安装
 
-普通版可从 [GitHub Releases](https://github.com/RuisongZhou/Freehands/releases) 下载。接入 Runtime 0.8.0 请[从源码构建](docs/runtime.md#从源码构建)，预发行版 0.1.0 RC 1 不适用。两个版本包名都是 `dev.freehands`，只装一个：
+普通版可从 [GitHub Releases](https://github.com/RuisongZhou/Freehands/releases) 下载。接入 Runtime 1.0 请[从源码构建](docs/runtime.md#从源码构建)，预发行版 0.1.0 RC 1 不适用。两个版本包名都是 `dev.freehands`，只装一个：
 
 | 用途 | 安装包 | 系统要求 |
 |---|---|---|
@@ -70,7 +70,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 如果你只用普通版，跳到[开始使用](#开始使用)。接入 Runtime 不用开启无线调试，也不用在 Freehands 里填 API Key 或启动实时模式。
 
-1. 在同一台设备上安装 Runtime 0.8.0、「Runtime 管理」和 Freehands **Runtime 版**。打开 Freehands，开启无障碍服务，建议允许通知以便随时停止。
+1. 在同一台设备上安装 Runtime 1.0、「Runtime 管理」和 Freehands **Runtime 版**。打开 Freehands，开启无障碍服务，建议允许通知以便随时停止。
 2. 在「Runtime 管理」确认 Freehands 的 `phone` 服务可用。切换到新包名的 Runtime 后需要重新配对并授权。在新版已配对时，进入「智能体接入」→ 选择该智能体 →「修改服务」，保留已有勾选，另选 Freehands 并保存。首次连接见[配对与授权](docs/runtime.md#配对与授权)。
 3. 确认该智能体显示「已连接」，且能看到 `phone__open`、`phone__read`、`phone__act`、`phone__close`。在智能体的对话框里试一句：
 
